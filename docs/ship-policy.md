@@ -1,0 +1,2446 @@
+# The repo ship policy: `.gstack/ship-policy.json`
+
+`/gstack-ship` reads one machine-readable file per repository that says how releases
+are stamped and merged: the bump level, the queue mode, the repo's own release
+tool, the paths where version mentions are rewritten, the CHANGELOG, a paired
+mirror, the history policy and the preregistered evals. Without the file
+nothing changes: every key has a default that reproduces today's behavior.
+
+The file is **read from the committed copy on the base branch**
+(`origin/<base>`), never from the PR's working tree, so a PR cannot smuggle a
+command into its own gate. **File presence never authorizes execution:**
+`gstack-restamp` runs `release_tool` only under `/gstack-ship` or with
+`--allow-repo-commands`; standalone it lists the commands and exits 3 with
+`repo commands not executed (pass --allow-repo-commands)`. A PR that
+introduces or changes the policy runs under the reviewed bootstrap path
+(`--policy-from head --allow-repo-commands`), which prints
+`policy: head (unreviewed)`.
+
+Tools: `gstack-ship-policy init|validate|show-effective|check-history`,
+`gstack-restamp`, `gstack-tree-receipt`, `gstack-ship-receipt docs-caps`,
+`gstack-ship-queue` ([shared merge queue](#run-a-shared-merge-queue), [merge trains](#run-a-merge-train)),
+`gstack-evidence bundle|ancestor`. They share the exit table (`0` ok, `1`
+fail, `2` usage, `3` refused or needs a flag) and end every error line with a
+code from [troubleshooting.md](../crew/docs/troubleshooting.md#queue-aware-ship-policy-restamp-tree-receipt-ship-receipt).
+
+<a id="schema-v1"></a>
+## Schema v1
+
+`gstack-ship-policy init` writes every key at its default; `init --explain`
+prints this table. JSON carries no comments, so examples live in
+`.gstack/ship-policy.example.json`. Unknown top-level keys are errors: a key
+from a newer gstack, or a misspelled one, fails closed (`POLICY_INVALID`)
+instead of being ignored. The one extension point is a key inside `land` or
+`docs_only`: this gstack and later ones ignore it with a `WARN` line
+(`validate --json` lists it under `warnings`), so a later release can add a
+nested key without breaking readers that carry this rule. A nested key that
+must be enforced still names its own introducing version, as
+`land.docs_only_skip` does, so `validate` asks for `min_gstack_version`. Every key has an
+introducing version (`init --explain` and `validate` print it). A key newer
+than 1.91.98.0 set to a non-default value requires `min_gstack_version` at
+least at its introducing version, and a gstack older than `min_gstack_version`
+refuses the file (`POLICY_GSTACK_TOO_OLD`). `validate` ends with
+`MIN_READER: gstack <version>`, the floor every lane reading the policy needs.
+`validate` also refuses a `min_gstack_version` above the newest stable gstack
+release (`POLICY_FLOOR_ABOVE_STABLE`, naming both versions): every
+stable-channel lane would refuse that policy until a later release is cut. The
+release is the highest `v<version>` tag at the commit gstack's origin `stable`
+branch points to (a tag a half-way cut left above stable does not count), else
+the VERSION at the local stable ref, else the highest local release tag
+(`GSTACK_STABLE_REPO` names another gstack checkout); when none resolves it warns (`STABLE_RELEASE_UNKNOWN`) and says the
+floor was not compared. The pregate `policy-floor` check does the same on a
+branch that changes the policy.
+
+| Key | Values | Default | Meaning |
+|---|---|---|---|
+| `bump` | `patch` \| `ask` \| `never` | `ask` | `patch` skips the MINOR/MAJOR prompt in `/gstack-ship` and `gstack-restamp --next` bumps PATCH; `ask` keeps the prompt, and in a session no person answers any version `/gstack-ship` would write (`--bump` on a fresh branch, `--version <v>` on a bumped one) stops with `BUMP_ANSWER_REQUIRED` until `--answer "<the owner's words>"`; `never` is for a repo whose unit PRs never change VERSION: `/gstack-ship` keeps it with no question, refuses `--bump`, and `gstack-restamp --next` needs an explicit `--bump` or `--version` (the release process bumps). CI's Version Gate passes a head that keeps VERSION; a release PR that moves it takes the ordinary bump and collision rules. `never` needs `min_gstack_version` at its introducing release and cannot be combined with `queue_mode: stamp-at-merge`, `train` or `changelog_fragments`, which stamp a version at every merge. |
+| `queue_mode` | `claim-at-open` \| `stamp-at-merge` | `claim-at-open` | See [stamp-at-merge](#stamp-at-merge). `claim-at-open` is today's queue (`gstack-next-version` claims a slot when the PR opens). |
+| `release_tool` | command or `null` | `null` | The repo's own release command (`bun run release:restamp`). Runs in an isolated staging worktree under the [release-tool contract](#release-tool-contract). |
+| `release_outputs` | globs | `[]` | Paths the release tool may write beyond the version files, lockfiles, CHANGELOG and `stamp_paths`. Anything else is `RESTAMP_OUTPUT_OUTSIDE_ALLOWED`. |
+| `stamp_paths` | globs | `[]` | Where exact `(was X)`, `since: X` and `vX` mentions of the branch's tentative version (quoted or bare: `since: 'X'` counts) are rewritten on a restamp. |
+| `changelog` | path or `null` | `CHANGELOG.md` | Re-headed on a restamp: the PR's `## [Unreleased]` (or old-version) section moves to the top as `## [<version>] - <date>`. |
+| `mirror` | relative path or `null` | `null` | A paired checkout to restamp identically (tier 2: validated and confined today, not yet run). |
+| `history` | `merge-only` \| `squash-ok` \| `no-rewrite` | `squash-ok` | `merge-only` makes `/gstack-ship` refuse a squash or rebase plan and land keep a merge commit; `gstack-ship-policy check-history` reports a rewritten branch (`HISTORY_POLICY_VIOLATION`). `no-rewrite` refuses a rebase or force-push the same way but lands each PR as one squashed commit ([writing-prs.md](writing-prs.md#the-commit-on-main)); it needs `min_gstack_version` at its own release (`HISTORY_NO_REWRITE_KEY_VERSION`). |
+| `preregistration_shas` | commit ids | `[]` | Each must be an ancestor of HEAD before push: `gstack-evidence ancestor --from-policy`. |
+| `stamp_sensitive_gates` | evidence labels | `[]` | Gates that read VERSION or generated bytes (gstack's own `tests` lane does, through the agents-digest freshness test). The tree receipt never marks them reusable. |
+| `pr_count` | `{ default_pr_count, split_requires_owner }` | `{1, true}` | The PR-count row in plan reviews. |
+| `maintainers` | GitHub logins | `[]` | Maintainer set for `/review` contributor mode; empty means repository push permission. |
+| `stamp_files` | globs | `[]` | The repo's stamp rule: when set, only these files may differ by a stamp (list the version file, manifests, plugin trees and the files holding the PR's own `since:` rows). It applies before every other stamp rule, so a doc `vX` mention outside it is a difference. |
+| `stamp_patterns` | literal templates | `[]` | At most 16 templates of at most 128 characters, each with exactly one `{version}` slot (`"version": "{version}"`, `since: '{version}'`, `<!-- x-stamp: {version} -->`); matched literally at a version boundary, never as a regex. The restamp writer, its mention scanner and the tree receipt use them beside the built-in forms. |
+| `stamp_placeholders` | literal placeholders | `[]` | At most 16 one-line literals of at most 32 characters, never `{version}` and never a version (`["TBD"]`). On a line the branch added itself, a placeholder inside a `stamp_patterns` template (`since: 'TBD'` under `since: '{version}'`) may become that template at the new version, and the tree receipt reads the change as a stamp. The built-in forms never take a placeholder, and neither does a base line, even one whose text duplicates a branch line. The writer does not fill placeholders: the repo's `restamp_command` does. A newer key: set `min_gstack_version` to the release `gstack-ship-policy validate` names. Empty accepts no placeholder. |
+| `restamp_command` | command or `null` | `null` | The repo's own restamp, run first in the staging worktree; see [restamp_command](#restamp-command). |
+| `migrations` | `{ dir, id }` or `null` | `null` | The migration directory and a regex with exactly one capture group for the number in a file name (`"^v(\\d+)-"`); `gstack-pregate regate` reports `MIGRATION_COLLISION`. |
+| `gate_command` | command or `null` | `null` | The repo's full pre-merge gate. `gstack-ship-queue gate-ahead` and `ready` print it for the caller to run (in the background or in CI); gstack never executes it. Needs `min_gstack_version`. |
+| `full_e2e` | `true` \| `false` | `false` | `true`: every merge needs a passing full-gate result bound to a tree equal to the merging one modulo stamps; `gstack-ship-queue ready`, `stamp` and `verify` refuse without one (`QUEUE_GATE_MISSING`): a gate-ahead record, or the lane's `--gate-exit 0 --gate-log <file>` from its run on the gated head. Needs `min_gstack_version`. |
+| `review_exclude_paths` | git glob pathspecs | `[]` | Files whose lines `gstack-land-check brief` leaves out of what a reader gets; it names them. Read from the base only; see [review_exclude_paths](#review-exclude-paths). Needs `min_gstack_version`. |
+| `readers` | `{ forbid_fetch?, forbid_paths?, brief_note? }` | `{ [], [], null }` | What the readers of a second look may not fetch or open; see [readers](#readers). Read from the base only. Needs `min_gstack_version`. |
+| `min_gstack_version` | version or `null` | `null` | The oldest gstack that may read the file; see the compatibility rule above. |
+| `docs` | `{ caps: [{ path, max_bytes }] }` or `null` | `null` | Documentation files with a byte cap. Before a push `/gstack-ship` runs `gstack-ship-receipt docs-caps --base <base>` (the caps come from `origin/<base>`'s policy, never the branch's copy; `--policy <file>` is for a repository bootstrapping its policy) and prints one `DOCS_CAP: <path> <bytes>/<max> ok\|over` line per cap; any `over` (an absent file counts) exits 1 and blocks the ship until the file is trimmed or the cap raised on the base branch (`DOCS_AUDIT_BLOCKED`). At most 64 caps, each path contained. See [the ship receipt](#ship-receipt). Needs `min_gstack_version`. |
+| `train` | `{ gate_workflow, free_workflow, full_gate_check, record_artifact, max_size, fill_hours, screen_selection, trial_reservation_usd, land? }`, `{ gates, land, max_size, fill_hours }` or `null` | `null` | Turns on [merge trains](#run-a-merge-train), read from the base revision only. Every field is required and an unknown field is `POLICY_INVALID`: `max_size` 1 to 6, `fill_hours` above 0 and at most 24, `screen_selection` `gstack-paid` \| `none`, `trial_reservation_usd` above 0 and at most 100. A block with `gates` ([any repository](#train-gates)) takes `max_size` 1 to 5 and needs `min_gstack_version` at least `TRAIN_GATES_KEY_VERSION`. `null` keeps the per-PR queue exactly as it is. Needs `min_gstack_version`. |
+| `merge` | `train` \| `direct` | `train` | `direct` lands each READY PR at its own green head with [`land --pr <n> --pin <sha>`](#land-direct): no train and no stamp commit, and `train build` refuses. A PR then leaves VERSION, the `package.json` version and the CHANGELOG at its merge base, and the release sets them. Needs `changelog_fragments`, and the stamping `land --pr <n>` refuses under it. `train` keeps merge trains. Read from the base revision only. Needs `min_gstack_version`. |
+| `land` | `{ merged_checks?, docs_only_skip?, merge_commit_paths?, merged_ci? }` or `null` | `null` | Under `merge: direct`, the shell commands (1 to 16, one line of at most 512 characters each, 15 minutes each) [`land --pin`](#land-direct) runs on the pin merged onto the base tip when the base moved past the pin's merge base; it lands only when every one exits 0. They are repo commands, so land runs them only with `--allow-repo-commands`, never under `--dry-run`. `null` lands a stale base untested with a `STALE_BASE: warn` line. `docs_only_skip` lists `merged_checks` commands to skip for a docs-only pin ([pregate.md](pregate.md#docs-only)) and needs `min_gstack_version` at its own release (`LAND_DOCS_ONLY_SKIP_KEY_VERSION`), because older releases refuse it. `merge_commit_paths` (1 to 64 git glob pathspecs, no `..`) makes every land form keep a merge commit, with the plain subject and body, for a PR that changes a matching path, such as an eval results PR whose run records point to its own commits; with it, `merged_checks` may be left out, and it needs `min_gstack_version` at its own release (`LAND_MERGE_COMMIT_PATHS_KEY_VERSION`). `merged_ci` (`{ workflow, profile }`) dispatches that workflow on the merged commit after any `merged_checks` pass, or waits on an earlier land's run of it on the same merged tree, and lands only when that run passes the named run profile of `.gstack/pregate.json` ([land --pin](#land-direct)); with it, `merged_checks` may be left out, and an older gstack ignores it with a warning. Any other key under `land` is a warning, ignored. Read from the base revision only. Needs `min_gstack_version`. |
+| `docs_only` | `{ allow, deny?, tests? }` or `null` | `null` | Human-docs paths beyond `README.md`, `docs/**.md` and `changelog.d/*.md` for the [docs-only class](pregate.md#repo-docs-paths) (`{ "allow": ["wiki/board/**.md"] }`). `allow` (1 to 16) takes narrow Markdown globs: each ends in `.md`, starts with a literal directory or file name, and passes through no hidden, code, test or agent directory; `**`, `*`, `*.md` and patterns naming agent files are `POLICY_INVALID` with an example of a narrow one. `deny` (up to 64 globs) removes paths, built-in ones included. `tests` (up to 16 test files) are the repository's checks for those directories: the docs lane runs them, and a non-prose file that reads an allowed directory refuses the class unless it is tied to one; a listed test missing from the branch refuses it too. The built-in deny list always wins. Any other key under `docs_only` is a warning, and the classifier then ignores `allow`. Read from the base revision only; a pull request that edits this file is never docs-only. Needs `min_gstack_version`. |
+| `release_gate` | `{ cadence_hours, gate_workflow, branch, stable_ref, check_name }` or `null` | `null` | One full paid gate on main every `cadence_hours` (8 to 168) instead of the per-push main backstop, feeding the stable release; see [release_gate](#release-gate). Every field is required. `null` keeps the per-push backstop. Needs `min_gstack_version`. |
+| `test_code` | glob list | `[]` | <a id="test-code"></a>Not used any more: it told an older `/gstack-ship` which files are tests. Still accepted, so a policy that has it keeps working. |
+| `plan_record` | `off` \| `warn` \| `require` | `off` | <a id="plan-record"></a>Whether `gstack-ship-queue ready` and `land` (direct, stamp and train land) check the PR body's `Plan:` line (GST-1751). The line is the brief's (`Plan: approved: <run id or row id>`, `Plan: exempt: <reason>` or `Plan: required`), written under `## Approvals` by `gstack-approvals render --plan`. `ready` resolves it with lib/plan-record.ts against every branch's approval rows on the lane machine: a run id needs the newest gate revision's plan approval answered `approved`, in the owner's words, with no decision of that revision left unanswered; a row id needs an approved row that is not a ruling or grant, and a row from an autoplan run stands for that run's gate the same way; a broken or unreadable store refuses (`PLAN_STORE_UNAVAILABLE`) and never throws, and under `off` changes nothing; an exemption must be one crew/docs/captain.md lists or `crew:<rule>`; a diff of changelog fragments only needs no line. `ready` (train ready included) prints `PLAN:` and writes the resolved record into the READY note; `land` checks that the note carries the PR body's current line and never reads the store. `warn` prints and continues; `require` refuses (`PLAN_RECORD_MISSING`, `PLAN_UNRESOLVED`, `PLAN_NOT_APPROVED`, `PLAN_EXEMPT_UNKNOWN`, `PLAN_STORE_UNAVAILABLE`, `QUEUE_PLAN_MISMATCH`). When this key is `off` or absent, the mode comes from `GSTACK_PLAN_RECORD` (a crew's opt-in), then `plan_record` in `<state root>/config.yaml` (`gstack-config set plan_record off|warn|require`: the untracked source for a repo that commits no `.gstack/`; a typo is rejected, and the `PLAN:` line names the file), then `warn` in a Capy session (`GSTACK_CAPY=1`), then `off`; a machine's key never loosens a tracked `warn` or `require`. A repo with no tracked policy gets the check at `ready` only: ready writes no READY note there and `land` refuses before its plan step. Capy's state root does not survive a fresh machine, so a Capy crew that wants more than `warn` sets `GSTACK_PLAN_RECORD` in its project env. On a public or unknown-visibility repository `render --plan` writes `Plan: approved (record r-<12 hex>)`, an opaque id of the approval row (opaque, not secret), so no run id, row id or path reaches the PR body or the READY note pushed to origin; `ready` resolves it by hashing every row id it reads and then applies the row-id rules, and render refuses with no output when an approved line does not resolve. gstack never infers a feature from the diff, title or changelog. Read from the base revision only. Needs `min_gstack_version`. |
+| `ci_record_timeout_s` | integer seconds, at least 60 | `600` | <a id="ci-record-timeout"></a>How long one `gstack-evidence record-ci` may spend finding and verifying the CI run before it stops that lane as `ci_record_timeout`, in an older `/gstack-ship`. Nothing reads it any more; it is still accepted, so a policy that has it keeps working. Needs `min_gstack_version`. |
+| `base_red` | `{ setup, select, timeout_sec }` or `null` | `null` | How `/gstack-ship` proves a failure is the base branch's own before pausing on it; see [base_red](#base-red). Read from the base revision only. Needs `min_gstack_version`. |
+| `changelog_fragments` | `{ dir, required_checks? }` or `null` | `null` | PRs carry unversioned [CHANGELOG fragments](#changelog-fragments) in `dir` (one flat, repo-relative directory, no `..`) and the merge step ([`land`](#land)) assigns the version (under `merge: direct`, the [release PR](#release-stamp) does). `required_checks` (up to 50 distinct names) are the checks [`train land`](#stamped-trains-under-changelog_fragments-train-land) requires present and green on a stamp commit. `null` keeps `[Unreleased]` sections and per-PR stamps. Needs `min_gstack_version`. |
+
+Containment, checked by `validate` and again at write time: paths and globs are
+repo-relative with no `..` segment, under 256 characters, at most 64 per list
+(`review_exclude_paths` takes up to 256),
+and a glob's regex expansion under 512 characters; `release_tool` is under 512
+characters with no newline; a matched file that resolves through a symlink to
+outside the repository is refused (`POLICY_CONTAINMENT`). A mirror may start
+with `..` (a sibling checkout) but has no interior `..`; mirror writes are
+confined to that directory.
+
+## gstack's own files
+
+gstack's policy (`.gstack/ship-policy.json`, tracked beside `generated.json`
+and `pregate.json` under the otherwise ignored `.gstack/`) runs the repo on
+stamp-at-merge: the version is allocated once, when the PR is next in the queue,
+every bump is PATCH, and `/review` reads the maintainer set from the file. It
+names the release tool, which writes the agents digest and
+`docs/context-bill.md`:
+
+```json
+{
+  "bump": "patch",
+  "queue_mode": "stamp-at-merge",
+  "release_tool": "bun scripts/gen-agents-digest.ts && bun bin/gstack-context-bill --write docs/context-bill.md",
+  "release_outputs": ["agents-digest/gstack-AGENTS.md", "docs/context-bill.md"],
+  "stamp_paths": ["lib/ship-policy.ts"],
+  "stamp_patterns": ["_KEY_VERSION = '{version}'"],
+  "changelog": "CHANGELOG.md",
+  "history": "squash-ok",
+  "stamp_sensitive_gates": ["tests"],
+  "changelog_fragments": { "dir": "changelog.d", "required_checks": ["free-tests", "windows-smoke", "Check VERSION is not stale vs queue", "quality", "check-freshness", "actionlint", "Plain title"] },
+  "min_gstack_version": "1.91.340.0"
+}
+```
+
+gstack itself runs on [changelog fragments](#changelog-fragments): a PR adds
+`changelog.d/<branch-slug>.md` and never a version, and trains merge through
+[`train land`](#stamped-trains-under-changelog_fragments-train-land) instead
+of slot calls. `required_checks` names the pull_request checks that run on
+every PR (branch protection enforces only `free-tests`); a workflow with a path
+filter (Windows Setup E2E, make-pdf gate, Native ARM Setup Smoke, Dependency
+Review) is left out, because a stamp commit of a PR outside its paths never
+gets that check and `train land` would hold on it. `min_gstack_version` is
+1.91.340.0, the first release that reads `required_checks` and counts a
+stamped slot as merged only when GitHub reports it MERGED, so an older gstack
+refuses the file by name (`POLICY_GSTACK_TOO_OLD`).
+
+`.gstack/ship-policy.example.json` shows every key set the way a serial-merge
+repo with a release script, docs mentions and a mirror would set them.
+
+<a id="queue-side-procedure-for-gstack"></a>
+### Queue-side procedure under `stamp-at-merge` without fragments
+
+gstack itself no longer follows these steps. Since #3654 (v1.91.342.0) its
+policy sets [`changelog_fragments`](#changelog-fragments), so a gstack PR adds
+a fragment and never a version, and trains merge through
+[`train land`](#train-land). The steps
+below are for a repo on `stamp-at-merge` whose policy has no
+`changelog_fragments`. Who does what there, for the PR author and for the
+thread running the merge queue:
+
+1. **Open.** The branch carries a tentative stamp of the base's version plus
+   PATCH (`gstack-version-bump write --version <base+patch> --regen-digest`)
+   and its CHANGELOG section headed with that version directly under
+   `# Changelog`; `## [Unreleased]` is also accepted. Nothing is claimed and
+   `gstack-next-version` is not consulted; the tentative version is only the
+   guess that makes the common case free. CI runs on this head as usual.
+2. **Register.** The queue records the PR and its intended order.
+3. **Stamp when next.** With every check green on the current head and
+   `origin/main` at the SHA the queue assumed, the PR owner (never the queue)
+   runs on the branch:
+   `gstack-restamp --next --base main --allow-repo-commands --pr <n> --expect-base <main-sha> --expect-order <pr,...>`.
+   When the base has not moved past the tentative stamp it prints
+   `RESTAMP: X -> X (noop)` and `FILES: (none)`, and the green head is the
+   merge candidate with no further CI. When the base moved, it stamps base +
+   PATCH, re-heads the CHANGELOG above the base's top entry, reruns the
+   release tool, prints `STAMP_VERSION: <X>` and the stamp diff, and refuses
+   with `QUEUE_STALE` (nothing written) when the base or order moved after
+   `--expect-base` was read. The owner commits and pushes the stamp commit,
+   lets CI run on it, and reports `READY #<n> <sha> STAMP_VERSION=<X>`.
+4. **Merge.** The queue verifies on that exact SHA: `VERSION` equals
+   `STAMP_VERSION`, the CHANGELOG's top heading is `[<X>]` and the heading
+   below it is the base's current version, every check is green on that SHA,
+   and, when a stamp commit was pushed, it changed only `VERSION`,
+   `package.json`, `CHANGELOG.md` and the release outputs
+   (`gstack-tree-receipt --gated <green-head> --current <sha>` prints the
+   per-file verdict). It then squash-merges with the merge API's expected-head
+   `sha` set to that SHA, so a late push is rejected by the server. "VERSION
+   above main" is replaced by "VERSION equals the restamp's STAMP_VERSION on
+   the SHA being merged, and that version is base + PATCH at merge time".
+5. **Not next.** A PR waiting behind another may gate ahead locally with
+   `gstack-restamp --after <predecessor-pr>`; it pushes nothing. When the
+   predecessor lands, the waiting PR merges `origin/main` in (never a rebase),
+   keeping its own CHANGELOG section above the newly merged one, and step 3
+   runs.
+
+Until this policy is on `origin/main`, `gstack-restamp --next` reads the base's
+`bump: ask` and falls back to a MICRO bump; pass `--bump patch` on the first
+PR stamped after the flip if its base predates it.
+
+<a id="run-a-shared-merge-queue"></a>
+## Run a shared merge queue
+
+`gstack-ship-queue` strings `gstack-restamp`, `gstack-tree-receipt` and the
+ship receipt into the coordinator protocol, so nobody proves a stamp diff by
+hand. It is for crews that merge in a set order; without it, whoever wrote a PR
+lands it ([/captain](../captain/SKILL.md)). Here the coordinator owns the order and
+every merge. Each step ends in a line the other side acts on, then
+`GSTACK_RESULT: skill=ship-queue status=complete|refused run=<path>`. Nothing
+here pushes, except `ready` under `changelog_fragments` (its READY receipt goes
+to `refs/notes/gstack-trains`) and [`land`](#land).
+
+**1. Lane: report ready (unstamped).** After the gate and pregate pass on the
+pushed head:
+
+```bash
+gstack-pregate run --allow-repo-commands
+git push
+gstack-ship-queue ready --pr 42
+```
+
+```
+READY #42 <head> STAMP_VERSION=unstamped
+pr: https://github.com/<owner>/<repo>/pull/42
+head: <head>
+version: unstamped
+base: origin/main@<sha>
+ci: green at <head12> (passed=31 failed=0 pending=0 skipped=2)
+PREGATE: pass tree=<tree12> head=<head12> checks=6
+gate: command="<gate_command>" full_e2e=no gate-ahead=none
+SHIP_RECEIPT: pr=42 head=<head12> …
+READY_RECEIPT: <state root>/ship-queue/ready/<repo key>/42-<head>.json (notes pushed to origin refs/notes/gstack-trains)
+```
+
+Under `changelog_fragments`, a `READY_RECEIPT:` line follows, written only when
+every check above passed; `land` refuses a pin without one. It says `notes
+pushed` only once origin holds the note; otherwise `ready` refuses with
+[`QUEUE_READY_NOTE_UNPUSHED`](../crew/docs/troubleshooting.md#queue-ready-note-unpushed),
+as it does under a train, because `land` reads the note on origin.
+
+CI's Version Gate (`scripts/compare-pr-version.ts`) accepts that head as
+unstamped when `VERSION` and `package.json`'s version match its merge base, the
+CHANGELOG change is confined to `[Unreleased]`, and any changed release output
+is byte for byte what `release_tool` generates at the head's merge base
+`VERSION` (the head's own, so a later stamp on main changes nothing), so a
+generator change ships with its regenerated output and the slot's restamp
+regenerates it again. A release output that differs from that (a hand edit, one generated at a
+bumped version, or one the tool never writes), a `VERSION` bump or a
+`package.json` version change classifies the head as stamped, and it must then
+carry base + bump. The tool runs as head code in a throwaway worktree with a
+bare environment and no tokens; one that fails at the head is an error, never
+a pass.
+
+**A PR that conflicts with the base on CHANGELOG.md alone.** GitHub shows every
+READY PR as conflicting each time main stamps; the train merges the CHANGELOG
+by section, so the lane never merges main for it. The conflict does mean GitHub
+has no merge ref for the PR, so no `pull_request` CI runs on the head and
+`ready` prints `ci: none at <head12>` with a `ci-hint:` line. The lane then
+runs `ready … --dispatch-ci free-tests.yml,windows-smoke.yml [--timeout
+<s>]` (under a train policy): it dispatches each named workflow on the branch
+(`gh workflow run <wf> --ref <branch>`, skipped when a run at this head already
+concluded, and skipped with a note when the base has the workflow file but the
+branch predates it, since GitHub reads the file from the branch), waits for the
+runs (`CI_DISPATCH: <wf> --ref <branch> run <id> <url> <conclusion>`), clears
+every requires-remote pregate lane whose workflow is one of them with the run
+URL (`PREGATE_CLEARED: <lane> <url>`; a lane of another workflow stays
+uncleared and is named in the refusal), and then reads the head as usual,
+which passes because the dispatched check runs attach to the commit; the
+`ci-hint:` line then says those non-pull_request runs count. A red run clears
+no lane and refuses (`QUEUE_NOT_READY`); a run still going at `--timeout`
+(default 2700 s) is `QUEUE_TRAIN_PENDING`, and rerunning the command keeps
+waiting; a fork head is never dispatched here (`QUEUE_TRAIN_UNTRUSTED`). By hand the same four steps are `gh workflow
+run <wf> --ref <branch>`, wait, `gstack-pregate clear --remote <lane> --run-url
+<run>`, rerun `ready`. The `ci-hint:` line is advisory text for the lane;
+nothing parses it. `ready --screen` on such a PR has no merge ref to screen,
+so it builds the scratch merge described below (`SCREEN_MERGE:`, pushed as
+`screen/<pr>-<head12>`) and screens that; only a real conflict with the base
+(or a remote whose refs cannot be listed) is `QUEUE_SCREEN_STALE_REF`. A CHANGELOG-only conflict is screenable, and a
+lane whose skill's own paid cases ran focused may still READY with `--no-screen`.
+
+`ci:` reads every attempt of each check suite and judges a suite by its latest
+attempt that has jobs (earlier attempts count only when the latest has none).
+It keeps the newest run per check (one app's check name): a check that was
+re-run or superseded on the same commit is judged by its newest run (latest `completed_at`, then id; a run still in
+progress is newest); two apps reporting the same name stay separate; a run with
+no name or no readable `completed_at` counts on its own; commit-status contexts
+are counted one each. A workflow run that failed without starting any job
+counts as a failed check `<workflow> (run <id>, no jobs)` unless a later run of
+the same workflow replaced it; a run cancelled before any job is not counted.
+An unreadable list is unknown, never green. `gstack-pr-wait`, `gstack-ci-gate`
+and the release cut read CI through the same helper (`lib/ci-head-checks.ts`),
+on top of what they read before, so none of them calls such a head green.
+The one row they drop from before is a cancelled run that a newer run of the
+same check replaced while that run passed or still runs, which `ci:` already
+judges by that newer run (`gstack-pr-wait`, #4807); any other older red run
+still gates.
+
+When a check counts as passing only because a newer run from another check
+suite replaced a red one (a branch-only `free-tests.yml` dispatch beside the red
+`pull_request` run, which tested the merge with the base), `ready` prints
+`CI_SUPERSEDED: <check> red run <id> replaced by <id> (suite <a> → <b>)` under
+the `ci:` line, one per replaced run, and `land` prints the same under its `CI:`
+line. It is a warning and changes no verdict; a rerun in the same suite prints
+nothing ([what to do](../crew/docs/troubleshooting.md#ci-superseded)).
+
+It refuses (`QUEUE_NOT_READY`) when the working tree has tracked edits, HEAD
+is not the PR's pushed head, CI at that exact head is not green, or the pregate
+result is not a current pass, or when the pull request has a serious finding, a hold or a
+rejected approval open, or can't be undone and got no second look
+([the land check](#land-check)).
+Send the block as printed.
+
+**2. Lane behind another PR: gate ahead.** Gate the tree the queue will have
+once the predecessor lands, while it is still open:
+
+```bash
+git fetch origin pull/41/head
+gstack-ship-queue gate-ahead --after 41 --pr 42 --predecessor-ref FETCH_HEAD --allow-repo-commands
+```
+
+prints `GATE_AHEAD: pr=42 attempt=<id> gated=<sha> tree=<tree> merge_tree=<tree>
+predecessor=#41@<sha12> version=<N+1>`, the attempt's own `worktree:`, its
+`record:` file, `GATE_COMMAND:` (the policy's `gate_command`) and the exact
+`next:` line. Run the gate there, in the background or in CI, then bind it:
+
+```bash
+(cd <worktree> && <gate command>) > gate.log 2>&1
+gstack-ship-queue gate-ahead --record --pr 42 --attempt <id> --exit $? --log gate.log
+```
+
+`GATE_RECORD: pr=42 attempt=<id> exit=0 gated_tree=<tree> log_sha256=<sha256>
+current=yes`. The record keeps the log and removes only that attempt's
+worktree, and refuses (`GATE_AHEAD_ATTEMPT_INVALID`) when the worktree no
+longer holds the gated commit. If the predecessor moves, prepare a new
+attempt; attempts never share a worktree, the newest is current, and
+recording an older one later prints `current=no (superseded by <id>)`.
+`gate-ahead --list --pr 42` shows them all. Send the record file with READY.
+
+**3. Coordinator: call the slot.** Name the version, the base sha and the
+order: "#42 next at 1.2.7.0, base `<sha>`, order 41,42".
+
+**4. Lane: stamp.** A gate-ahead lane first merges `origin/main` (with the
+predecessor in it) into its branch, never a rebase. Then:
+
+```bash
+gstack-ship-queue stamp --pr 42 --version 1.2.7.0 --expect-gated <gated> \
+  --expect-base <sha> --expect-order 41,42 --allow-repo-commands
+```
+
+`<gated>` is the head the gate ran on: the pushed head the lane gated, or the
+record's `gated=` after a gate-ahead. The preflight refuses before anything is
+written unless the tree to stamp equals the gated one modulo stamps, the base
+is `<sha>` and, under `full_e2e`, a passing gate result is bound to the gated
+head. Then it runs the restamp, commits, reruns the tree receipt and prints
+
+```
+QUEUE_STAMP: 42 1.2.7.0 head=<sha> gated=<sha> tree=same-modulo-stamps receipt=<sha256>
+```
+
+Each stage is journaled in `.gstack/tmp/ship-queue/stamp-42.json`; the
+identical command resumes at the first unfinished stage, or returns the stored
+`QUEUE_STAMP` when it already finished. A refusal prints
+`QUEUE_STAMP_REFUSED: 42 head=<sha> committed=no|yes <sha> stage=<stage>`
+and the coded line (`QUEUE_STALE` carries a `recompute:` command). Push the
+stamp commit, wait for CI on it, run `ready` again
+(`READY #42 <head> STAMP_VERSION=1.2.7.0`) and send it with the
+`QUEUE_STAMP` line.
+
+**5. Coordinator: verify, then merge.** From the coordinator's own clone:
+
+```bash
+gstack-ship-queue verify --pr 42 --gated <gated> --receipt <sha256> --expect-head <head> [--gate-exit 0 --gate-log <file>]
+gstack-ship-queue verify --pr 42 --record <gate-ahead record> --receipt <sha256> --expect-head <head>
+```
+
+It fetches `refs/pull/42/head` and reruns the tree receipt there, so
+`QUEUE_STAMP` is never a pasted claim: `VERIFY: 42 1.2.7.0 head=<sha>
+gated=<sha> tree=same-modulo-stamps receipt=<same sha256>`. Under `full_e2e`,
+`--gated` also needs the lane's passing gate log from its run on that head
+(`--gate-exit 0 --gate-log <file>`), else `QUEUE_GATE_MISSING`. With a gate-ahead
+record, whose gated commit never left the lane's machine, it first recomputes
+the merge with `git merge-tree --write-tree <branch head> <predecessor head>`
+and compares it with the recorded merge tree, rebuilds the gated tree from
+the recorded stamp patch and compares it with the recorded `gated_tree`,
+proves that patch is stamps only, checks the predecessor did not move, and
+prints `merge_tree:`, `gated_tree:` and `gate:` lines. The last line is
+`MERGE_CONDITION: sha=<head>`: merge with that expected head. Any
+`QUEUE_VERIFY_MISMATCH` means do not merge.
+
+**Rolling out `gate_command` and `full_e2e`.** Commit them (with
+`min_gstack_version` at their introducing version, which `init --explain`
+prints) only after every lane's gstack is at least that version, the crew's
+install floor (`GSTACK_MIN_REVISION`). A lane on an older gstack refuses the
+policy by name rather than reading it differently.
+
+<a id="run-a-merge-train"></a>
+## Run a merge train
+
+A merge train gates several READY PRs with one full gate instead of one gate
+each. The coordinator merges the pinned, unstamped PR heads in slot order onto
+main in a scratch worktree, records each prefix tree (T0 is main, Tk is the
+train head), runs the free tests and then one full gate on the train head, and
+merges the PRs one at a time, each only while main's tree equals the prefix
+the gate covered modulo stamps. A red train is bisected on its red cases only.
+
+The surface is off unless the base revision's `.gstack/ship-policy.json`
+declares a `train` block. Without one, `train …` and `verify --train` refuse
+with `QUEUE_TRAIN_OFF`, and `ready --pr <n>` prints exactly the per-PR READY
+block above (`--screen`, `--no-screen` and `--broad` are ignored with a
+warning on stderr). A repository without gstack's eval workflow declares
+[`gates`](#train-gates) instead. A block for gstack itself would read:
+
+```json
+"train": {
+  "gate_workflow": "evals.yml", "free_workflow": "free-tests.yml",
+  "full_gate_check": "gstack/full-gate", "record_artifact": "gstack-train-record",
+  "max_size": 5, "fill_hours": 1, "screen_selection": "gstack-paid",
+  "trial_reservation_usd": 1.5
+},
+"min_gstack_version": "<the version that introduced train>"
+```
+
+gstack's own policy carries this block. It went live after the workflow side
+(the train-nonce record, the `cases` and `prefix_shas` inputs, the dispatched
+screen) merged and one dry-run train passed: two unstamped scratch docs PRs on
+a scratch base whose `route` step read the policy from that base instead of
+the default branch. `gate_workflow` is dispatched with
+`evals_all`, `expected_sha` and `nonce` (bisects add `cases` and
+`prefix_shas`, screens add `screen_pr`, `screen_merge_sha` and
+`screen_policy`). That run publishes `full_gate_check` as a check run on the
+train head and the train record as the `record_artifact` artifact only when
+its census is complete and green; gstack reads both and never writes a
+check. `screen_selection: gstack-paid` computes gstack's paid case selection
+for the screen recommendation; `none` leaves the choice to the lane.
+`trial_reservation_usd` is what the bisect reserves for a trial without cost
+data.
+
+Every command prints its lines, the coded error line on stderr, then
+`NEXT: <command>` and `GSTACK_RESULT: skill=ship-queue status=… run=<record>`.
+Records live under `$GSTACK_STATE_ROOT/ship-queue/` (`trains/<nonce>/train.json`
+with one attempt record per dispatch, `ready/` receipts and `freeze/`) and
+are mirrored to origin as git notes on `refs/notes/gstack-trains` before any
+remote effect, so a lost machine loses nothing: `train status` on a clean
+state root rebuilds them. `GSTACK_SHIP_QUEUE_NOW` pins the clock for tests.
+
+<a id="train-land"></a>
+### Stamped trains under `changelog_fragments`: `train land`
+
+When the base policy also declares [`changelog_fragments`](#changelog-fragments),
+`train build` builds every prefix twice. T_i is the plain chain above. S_i is
+what slot i publishes: S_0 is the base and S_i = stamp(merge(S_(i-1), pin_i)),
+stamped by `gstack-restamp` with S_(i-1) as its base, so slot i folds only its
+own fragments (a stacked pin's parent fragments are already folded) and the
+versions run in slot order, each with its slot's effective bump. Before
+anything is pushed, each S_i must be merge(S_(i-1), pin_i) modulo stamps,
+keep every release entry of S_(i-1) byte for byte, and equal T_i outside
+release paths (version files, CHANGELOG, fragments, `release_outputs`,
+`stamp_paths`, `stamp_files`); otherwise `QUEUE_TRAIN_STAMP_MISMATCH`. Pass
+`--allow-repo-commands` when the policy has a `restamp_command` or
+`release_tool`. The record keeps both chains (`prefixes` and `stamped`), the
+train head and branch are S_k, and the one full gate runs on S_k, the exact
+tree the last merge publishes.
+
+**One land lock.** `train land` takes the same repository land lock as
+[`land`](#land), `refs/notes/gstack-land`, as `train <nonce> slot <i> (#<pr>)`,
+before its first read of main, so a standalone land and a train slot never
+both publish onto one main: whichever starts second refuses with
+`QUEUE_LAND_LOCKED`, naming the holder. Once a slot has merged, the train keeps
+the lock in phase `between`, which only the same train's next slot takes over,
+until its last landable slot lands; a refusal before a later slot's push (a
+failed `gh` or `git fetch` read, say) keeps it too, so no standalone land slips
+in while the train waits on a rerun. Before any slot merged, a refusal before
+the push releases it. After a push, a failure keeps the lock in its phase and a
+rerun of the same slot takes it back. A stop that freezes the queue
+leaves the lock in phase `freeze`, which `--break-lock` never breaks: only the
+repair train the freeze admits takes it over, and it is released when that
+train clears the freeze. `--break-lock` prints the holder (`LOCK_HOLDER:`),
+keeps land's staleness, mid-push and drift rules, refuses a `between` lock
+younger than 10 minutes, and refuses a live train run's lock unless
+`--break-train-lock` is also given. `train watch --land` goes through `train
+land`, so it stops with `NEXT:` on `QUEUE_LAND_LOCKED` like any refusal. A train
+`train land` refuses (one built without stamped prefixes or a gate) still merges
+through `verify --train` and `gh pr merge`, which neither take nor check this
+lock.
+
+Slots merge with `train land --train <nonce> --pr <n>`, never a slot call:
+
+1. The record must be the gated head's own chain. Walking first parents from
+   S_k gives T0 and S_1..S_k with the recorded commits and trees, and each
+   S_i's second parent is slot i's pin. A record rebuilt from notes that
+   differs anywhere refuses (`QUEUE_PROOF_MISSING`), and every later step uses
+   only that verified chain. main's tree must equal S_(i-1)'s exactly (slot 1:
+   the train base), and the PR's head its pin. main
+   equal to an earlier prefix refuses and names the slot to land first; main
+   equal to a later prefix confirms the slot (a rerun). A base that cannot be
+   fetched refuses (`QUEUE_PROOF_MISSING`), a fork head refuses
+   (`QUEUE_TRAIN_UNTRUSTED`), and a PR whose base is no longer the train's
+   base refuses (`QUEUE_NOT_READY`), here and again before the merge.
+2. It commits S_i's tree with parents [pin, main], adds the
+   `evals-no-debounce` label (a tool-made head gets no later push, so the
+   10-minute quiet window protects nothing), and pushes under
+   `--force-with-lease=<branch>:<pin>`; a foreign push is never overwritten
+   (`QUEUE_TRAIN_MOVED`). The stamp commit is deterministic and journaled
+   (`land-<n>.json` beside the train record) before the push, so a rerun
+   adopts its own stamp head instead of reading it as a move. A push that
+   fails while the branch still reads the pin is `QUEUE_NOT_READY`; rerun.
+3. It waits for the PR's checks on that commit (`--no-wait` prints the
+   command). Required checks run live at the slot until GSTA-156's exact-tree
+   reuse is on main. Every name in `changelog_fragments.required_checks` must
+   be present and green on the stamp commit (a check run of that name, all of
+   its `<name> (…)` matrix runs, or a status context); a missing one holds the
+   merge (`QUEUE_NOT_READY`) and the fix names it. Without the list, any green
+   set counts, so set it to the checks branch protection does not enforce.
+4. It refuses if main moved during the checks, merges with
+   `--match-head-commit`, and confirms main's tree is S_i exactly. Any other
+   main is the freeze path above (`QUEUE_TRAIN_TREE_MISMATCH`, backstop).
+   A slot counts as merged only when GitHub reports its PR MERGED. Main at
+   S_i with the PR still open refuses (`QUEUE_PROOF_MISSING`), and the
+   train's merged count, its freeze decision and the freeze record read
+   GitHub's state for every slot, never the record's `merged` list alone.
+
+`verify --train` refuses a stamped train and names `train land`. The backstop
+covers main only when its exact tree is some S_i of a green record (plain
+T_i records still cover modulo stamps). A dropped slot changes every later
+version, so the train is rebuilt, as today.
+
+<a id="train-gates"></a>
+### Trains for any repository: `gates`
+
+A repository without gstack's eval workflow declares its own gates instead of
+`gate_workflow` and the other gstack-evals keys. Such a train gates every
+prefix, not just its tip, so a red train names its culprit without a bisect:
+
+```json
+"train": {
+  "gates": [
+    { "kind": "workflows", "workflows": ["ci.yml"], "required_jobs": ["ci.yml/test", "ci.yml/lint"] },
+    { "kind": "command", "command": "bun test", "timeout_sec": 1800, "spend_cap_usd": 3 }
+  ],
+  "land": { "merge_method": "squash", "required_checks": ["test", "lint"] },
+  "max_size": 5, "fill_hours": 3
+},
+"min_gstack_version": "1.92.0.0"
+```
+
+A block with `gates` holds exactly these four keys; a gstack-evals key beside
+them is refused, and a block without `gates` is the gstack-evals kind and
+behaves exactly as above. `min_gstack_version` must be at least
+`TRAIN_GATES_KEY_VERSION` (lib/ship-policy.ts), so an older gstack refuses the
+policy by name. `max_size` is at most 5, because each gate runs on k+1
+prefixes.
+
+- **`workflows` gates.** Each workflow is dispatched on a pushed
+  `train-prefix/<nonce>/t<i>` ref with a `nonce` input; the train records the
+  nonce before it sends the dispatch and adopts only the workflow_dispatch run
+  whose run-name carries `[eval-bg <nonce>]`, never a run found by commit.
+  A prefix is GREEN only when that run tested the prefix head exactly, every
+  `required_jobs` entry (`<workflow file>/<job name as GitHub reports it>`)
+  concluded success and the run concluded success. With `record` set (an
+  artifact name), the run must also upload a JUnit XML or `{ "tests": [...] }`
+  JSON file reporting at least one executed test, and failed test ids become
+  the red cases. A red run gets one `gh run rerun --failed`: green on the
+  rerun is GREEN with a `FLAKY:` line, red again is real, and both attempts'
+  jobs stay in the record. `post_merge_checks` names checks that must succeed
+  on main after each land before the next slot lands (`verify --post-merge
+  <sha> --checks <names>`; `train land` checks the previous slot's merge and
+  refuses the next slot until they are green, and `train watch --land` runs it
+  between slots). A workflow whose concurrency
+  group is not keyed by `github.ref` (or the nonce) gets one prefix at a
+  time.
+- **`command` gates.** Each prefix is checked out clean and detached and runs
+  `command` on a Ubicloud VM through scripts/ubicloud/ubi-runner.sh
+  (standard-16, `UBI_OWNER` required). The VM's `git write-tree` must equal
+  the prefix tree, and exit 0 is GREEN. Only names in `pass_env` reach the VM
+  (`UBICLOUD_*` never). Each run reserves its timeout plus 10 minutes at the
+  list price, and each command gate's `spend_cap_usd` covers every run of that
+  gate in the train, reruns included (3 dollars covers six prefixes and one rerun at 1800 s; `train init`
+  prints that default and `train doctor` flags a cap below a full train). The
+  next run past the cap refuses (`QUEUE_TRAIN_SPEND_CAP`); raising the cap is a
+  policy commit that moves main, so it is followed by a new train.
+
+**The verdict.** T0 red is red on main (`QUEUE_TRAIN_RED_ON_MAIN`, fix
+forward). Otherwise the first non-green prefix decides: incomplete stops the
+train, red with a later prefix green is unattributed (repair or a new order,
+never an unchanged rebuild), and red with every later prefix red names its
+slot as the culprit (`QUEUE_TRAIN_RED`); the slots before it may land.
+`train bisect` and `train rebuild` refuse such trains, since every prefix
+already has its verdict. A green T0 run of the same gate at main's exact
+commit in another train is reused instead of run again.
+
+**Base-red PRs.** `ready --base-red`, which let a pull request ride behind the one that
+fixes the base, is refused (`SHIP_BASE_RED_FIXER`). Land the fix first; the other pull
+request follows once its own CI is green ([base_red](#base-red)).
+
+**Landing.** `train land` publishes T_i, or S_i when the train stamps
+(`changelog_fragments`, or `gates` with `queue_mode: stamp-at-merge`), with
+main's tree equal to the prefix before it. It records the mode, and the update
+commit when there is one, before its first remote effect:
+
+1. `direct`: `gh pr merge --<merge_method> --match-head-commit <pin>`, used
+   only when branch protection is readable and not strict, the pin merges onto
+   main as the gated tree exactly, and the pin's own checks (every
+   `required_checks` name) are green.
+2. `update`: the gated tree committed on [pin, main], pushed under the pin's
+   lease, its checks waited for, then merged at that commit. It is forced for
+   a stamped train, strict or unreadable protection, a conditional PR, a merge
+   that resolved release files, and a pin whose checks are red. `rebase`
+   always refuses (`QUEUE_TRAIN_LAND_METHOD`): it would replay commits, and
+   the replayed tree is not the gated one.
+
+Required checks are `changelog_fragments.required_checks`, else
+`train.land.required_checks`. Fork heads refuse. Either way main's tree must
+be the prefix afterwards, or the queue freezes as above; the backstop
+dispatches each gate workflow on main by nonce. `train watch --train <nonce>
+--land` runs build, verdict and every landable slot's land in order, and stops
+at the first refusal.
+
+**Setting one up.** `train init [--command "<test command>"]` reads branch
+protection, the base's workflows and the open PRs, and prints a block mapping
+each required check to its workflow job, the `nonce` input, run-name and
+concurrency snippet each gate workflow needs, and the land mode slots will
+use. It recommends `changelog_fragments` when open PRs bump the version, and
+refuses (`QUEUE_TRAIN_INIT_REFUSED`) only when they do and the policy neither
+declares fragments nor stamps at merge. After the block lands on the base,
+`train doctor` re-checks it: a missing workflow, nonce input or run-name, a
+required job no workflow defines, a concurrency group not keyed by ref, a push
+trigger that matches `train-prefix/` refs, a workflow never green on the base,
+a command gate cap below what a full train reserves, a merge method GitHub has
+turned off, and `rebase` as the merge method (`QUEUE_TRAIN_DOCTOR_FINDINGS`).
+Neither command writes anything.
+
+<a id="wave-prs"></a>
+### Wave PRs: several PRs in one slot
+
+When the queue is long, PRs that touch the same part of the code travel
+together as one **wave PR**: one integrator branch, one /gstack-ship, one READY, one
+train slot and one version (Garry's rule R46, 2026-10-31: "consolidating
+functional areas into larger wave PRs ... so we can land them faster with fewer
+test passes"). Each slot otherwise costs its own stamp commit and a full round
+of required checks before it merges, one slot after another, so a wave of
+three saves two of those rounds and two versions.
+
+```bash
+gstack-ship-queue wave plan                                     # read-only (merge-tree scratch objects aside): QUEUE, WAVE_ADVISED, WAVE_GROUP lines
+gstack-ship-queue wave build --area ship --prs 41@<sha>,42@<sha>,43@<sha>
+gstack-ship-queue wave build --wave <nonce> --continue          # after resolving a conflict in the printed worktree
+gstack-ship-queue wave build --wave <nonce> --drop 42           # rebuild without #42 as a new wave
+gstack-ship-queue wave build --wave <nonce> --release           # end the wave unlanded; its PRs ride alone
+gstack-ship-queue wave status [--wave <nonce>]
+gstack-ship-queue wave settle --wave <nonce> [--dry-run]        # after the wave PR merged
+```
+
+- **When.** `wave plan` counts the live READY PRs (open, head equal to their
+  READY receipt, CI green at that head; a READY head whose CI is red, still
+  running or absent prints a `NOT_GREEN` line and stays out of the plan; a
+  READY head that does not merge onto main with the train's merge rules prints
+  `NOT_MERGEABLE` with the conflicting files and stays out too, while a
+  conflict only in the CHANGELOG, which the train merges, does not count). A
+  READY PR whose CI, head, diff or merge onto main cannot be read fails the
+  whole plan with `QUEUE_PROOF_MISSING`. Over the
+  trigger (6) it prints `WAVE_ADVISED` and suggested groups of 3 to 6: PRs
+  whose changes to a common code file conflict (`git merge-tree` cannot merge
+  the two heads, or the check itself fails) always share a group, so that
+  conflict is resolved once. A PR that renames a file and one that edits the
+  old path are linked when the edit conflicts at the new path. A group of
+  linked PRs is never split across waves: one larger than the wave maximum
+  prints `WAVE_OVERSIZE` with no build command (land part of it as single
+  slots, then plan again). Hub
+  files never link PRs: anything under `docs/`, Markdown (generated skill
+  renders included; their `.tmpl` sources still link) and every `.json` or
+  `.jsonl` file (ledgers and registries). Most PRs append to them, and
+  linking through them once chained a 55-PR queue into a single area
+  (GST-770). Each group takes its largest PR's functional
+  area (a skill directory, the first word of a `lib/`, `bin/` or `test/`
+  module name, or `docs`), smaller groups ride solo, and the integrator is
+  the PR with the most changed lines. `train build` handed more than 6 pins
+  prints the same `WAVE_ADVISED` line. It is advice: urgent and repair PRs
+  still ride alone. While the queue stays long, plan new work as area waves
+  from the start, so each piece skips its own /gstack-ship.
+- **Build.** `wave build` checks every pin is an open, same-repository PR at
+  that head (`QUEUE_WAVE_MOVED`, `QUEUE_TRAIN_UNTRUSTED`), not already in a
+  live wave (`QUEUE_WAVE_DUPLICATE`), 3 to 6 of them (`QUEUE_WAVE_SIZE`;
+  `--min`/`--max` change it). It merges the heads in order onto main with the
+  train's merge rules, each as a merge commit whose second parent is the pin,
+  so no constituent is rebased or squashed. The wave record (kind `wave`) is
+  written locally and to `refs/notes/gstack-trains` before `wave/<nonce>` is
+  pushed, and each constituent gets one "frozen in wave" comment. Then the
+  integrator opens the wave PR (the printed `gh pr create` and body file, or
+  the host's PR tool), runs /gstack-ship on it and READYs it.
+- **Conflicts.** A merge that conflicts outside the CHANGELOG and the stamp
+  files stops with `QUEUE_WAVE_CONFLICT` and leaves the merge in progress in a
+  worktree under the state root. The integrator resolves and commits it there,
+  then `--continue` checks that commit merges exactly that pin onto the
+  recorded commit and finishes the chain.
+- **Frozen heads.** Once in, a constituent's head does not move. Fixes go on
+  the wave branch as integrator commits, which the chain check allows. A
+  constituent that has to change goes back to its owner: `--drop <pr>` builds
+  a new wave on a new branch (never a force-push; the integrator closes the
+  old wave PR first, and the old record is marked superseded), refused with
+  `QUEUE_WAVE_DEPENDENT` when another pin contains the dropped one. A drop
+  that would leave fewer PRs than the minimum releases the wave instead, and
+  `--release` does the same for a wave PR closed without merging: the record
+  is marked released and every constituent can be READY'd on its own again.
+  Both wait until the wave PR is closed, since a train that already admitted
+  it would still land it. A constituent must target the base branch; a
+  stacked PR is refused, because its pin carries its parent's commits.
+- **READY and the train.** `ready --pr <wave pr>` and `train build` read the
+  wave record for a `wave/<nonce>` head branch (rebuilt from the notes ref on a
+  fresh machine; `QUEUE_WAVE_UNKNOWN` when there is none). They walk the
+  branch's first parents back to the recorded base: every pin must be merged
+  unchanged, in order, and any other merge is refused. Every constituent must
+  still be open at its pin. READY gains `WAVE:` and `CONSTITUENTS:` lines.
+  `ready` and `train build` refuse a constituent of a live wave on its own
+  (`QUEUE_WAVE_DUPLICATE`), so it cannot land twice. A wave head may carry
+  train land's stamp commits after its last constituent, so a stamped wave
+  is re-READY'd like any stamped PR. From there the wave PR is an ordinary slot: `train
+  land`, `verify`, the stamp and the backstop treat it like any PR, and under
+  `changelog_fragments` its one stamp folds every constituent's fragment into
+  one version section.
+- **After the merge.** `wave settle` finds the wave PR merged into the base
+  branch, checks that its merge commit is on that branch and carries its head
+  (the head's tree, or the head merged onto the merge's parent when the train
+  merged the PR directly), and walks its chain (train land's stamp or update
+  commits on top are allowed). A
+  constituent still at its pin gets a "Landed in wave #W as vX (sha)" comment
+  naming any integrator commits or hand-resolved merges that touched its
+  files, and is closed. One whose head moved after the wave froze stays open
+  with a comment saying its newer work did not land. Comments carry a marker, so a
+  rerun posts nothing twice; `--dry-run` shows the plan.
+
+<a id="ship-before-ready"></a>
+**Operating invariants.** Each unit of work has one integration owner (the lane through
+READY, then the controller or merge lane onto the base branch). Overlap independent review,
+CI (via early push), and host preparation instead of serializing independent steps, and
+bind every check and review to exact revisions (commit, tree, and head SHAs).
+Lanes operate under outcome-level authority with one total upfront budget inside existing
+gates, surfacing only genuine owner-only exceptions; crew reporting and retros track
+**approval wait**, **repeat defects**, **time to first usable result**, and **owner
+interruptions** observationally without adding any new mandatory gate or daemon.
+
+**0. Before READY.** `/gstack-ship` runs the tests, checks the docs and writes the
+description. Under `queue_mode: stamp-at-merge` it bumps no version and never merges main
+into the branch; the train stamps at the slot. READY itself needs no receipt. `ready`,
+`train build` and `verify --train` ask the second and third question of
+[the land check](#land-check) for the pinned commit, `--dry-run` included, and refuse with
+its reason. Before that, and before it chooses the train or the plain path from the policy,
+`ready` fetches `origin/<base>` and reads the policy from it. A failed fetch refuses with
+`QUEUE_BASE_UNFETCHED`; the stamp path of `land` refuses the same way, and `land --pin`
+with `QUEUE_NOT_READY`.
+
+The slot's stamp commit changes only stamp files (and, from slot 2 on, merges main into the
+pin), so a second look at the pinned commit still counts for it.
+
+**1. Lane: READY with a screen choice.** Under a train policy READY needs an
+explicit choice:
+
+```bash
+gstack-ship-queue ready --pr 42                    # prints SCREEN: lines and the recommendation, refuses
+gstack-ship-queue ready --pr 42 --no-screen        # READY receipt; the PR rides unscreened
+gstack-ship-queue ready --pr 42 --screen [--broad] # dispatches one paid screen on the PR's merge SHA (a scratch merge when GitHub's merge ref lags the head; QUEUE_SCREEN_STALE_REF only on a real conflict)
+```
+
+Without a choice it prints the `SCREEN:` selection (with
+`screen_selection: gstack-paid`, the skill's own cases, the selector's mode and
+`recommend --screen` or `--no-screen`: `--screen` only when the selector's
+mode is `full-fallback`, an unknown dependency or a shared runtime input that
+restores every case, or when it cannot select at all; every other PR rides
+unscreened, and the train gate's full census runs its cases on the tree that
+merges) and refuses with `READY_SCREEN_CHOICE_REQUIRED`. The price line says
+the dollar figure is pending the cost replay; until it lands, `SCREEN:` shows
+case counts and the recommendation only. A lane that already ran focused
+local cases says so in the READY block and may pass `--no-screen`. `--screen`
+dispatches `gate_workflow` with `screen_pr`, `screen_merge_sha` (the
+`refs/pull/<n>/merge` SHA) and `screen_policy` (`narrow`, or `broad` with
+`--broad`, the full PR selection). A narrow screen, and `eval:bg:pr`, skip a
+changed file whose derived references reach every gate case and nothing
+narrower selects, along with its derived judges: the plan's reason names it,
+and the train gate's full census runs those cases. A `pull_request` run, the
+merge gate when the base has no `train` block, keeps the broad selection. Full-gate files, shared runtime and paid-runner
+inputs, and files the derivation cannot place still run the full gate on a
+narrow screen, except `setup`, which no paid run executes: a narrow screen
+derives it like any other file. The nonce key carries the purpose and
+the policy, so a repeat follows the same run and a broad screen never adopts
+a narrow one. The READY block gains `screen: …`, and the receipt is written
+locally and to the notes ref. `READY_RECEIPT:` says `notes pushed` only after
+`ready` reads origin's notes ref back and finds the note; after three tries
+without it, `ready` refuses with
+[`QUEUE_READY_NOTE_UNPUSHED`](../crew/docs/troubleshooting.md#queue-ready-note-unpushed),
+because `land` reads the note on origin. `--dry-run` prints the dispatch without sending
+it. Before dispatching, `ready` fetches the merge ref and requires its second
+parent to be the PR head and its first parent the current base: a missing,
+lagging or unfetchable merge ref (GitHub stops recomputing it while the PR
+conflicts with the base, CHANGELOG-only conflicts included) is replaced by a
+scratch merge of the head onto the base, pushed as `screen/<pr>-<head12>`
+(the `SCREEN_MERGE:` line says which); a screen dispatched on a stale ref would
+plan no cases and report success. Only a real conflict with the base (or a
+remote whose refs cannot be listed) is `QUEUE_SCREEN_STALE_REF`. Under either
+choice `ready` first reads what `gstack-pr-wait`'s base-overlap event reports,
+from git: when the base moved since the head forked and its new commits touch
+files the PR changes, `BASE_OVERLAP: <base> moved to <sha7> and touches files
+in this PR: <files>; the train's merge onto <base> is clean` (or `conflicts
+beyond the CHANGELOG and the stamp files (<files>)`), the train's own merge
+rules run as a dry run in object storage; a git read that fails prints
+`conflicts unknown` and refuses nothing. A conflict under `--no-screen` is
+`QUEUE_TRAIN_CONFLICT` at READY, since the train would stop at this PR: the
+lane reports it to the controller and, on its word (crew template rule 14),
+merges the base into the pin, resolves, pushes and runs /gstack-ship before READY,
+instead of learning it when the train is built. A finished screen that planned no cases (no
+`paid-plan` artifact, which a superseded run never uploads, or a plan manifest
+with nothing planned) is never followed as a screen: `ready --screen`
+dispatches a fresh one and `train build` prints `SCREEN: #<n> run <id> planned
+no cases …; counted as not-run` and seats the slot unscreened. A plan the
+queue cannot read keeps the slot screened, with `SCREEN: #<n> <reason>;
+counted as screened, unverified`.
+
+**2. Coordinator: build.** Name the pins exactly as READY reported them:
+
+```bash
+gstack-ship-queue train build --prs 41@<sha>,42@<sha>,43@<sha> --dry-run
+gstack-ship-queue train build --prs 41@<sha>,42@<sha>,43@<sha>
+```
+
+It prints `ORDER:` (the slot order to announce: screened PRs first in READY
+order, then unscreened PRs fill the remaining seats, and `HELD:` lists the PRs
+over `max_size`; `--order <pr>,<pr>,...` naming every
+pinned PR once replaces that rule, for a PR that must merge before another,
+and the train's later `NEXT:` rebuilds keep it), one `PREFIX: T<i> <commit>
+tree=<tree>` per prefix and one `SLOT:` per PR. `--dry-run` adds the
+`ESTIMATE:` line and writes, pushes and dispatches nothing. Otherwise it
+writes `train.json`, pushes `train/<nonce>`, dispatches `free_workflow` there
+and waits (`--free-timeout <s>`, default 2700) for a green
+`workflow_dispatch` run on that exact SHA, then dispatches the full gate
+through eval-bg's nonce. A train fills at `max_size` READY PRs or when its
+oldest READY has waited `fill_hours`, whichever comes first; until then
+`QUEUE_TRAIN_WAITING` names the time, and `--urgent` dispatches a one-PR
+train at once. The scratch merges run before the fill rule: every `train
+build` prints `#<pr> BASE_OVERLAP: <base> moved to <sha7> and touches files in
+this PR: <files>` for a seated pin whose files the base moved onto since it
+forked (the chain's merge onto the pin's own prefix is the verdict), refuses
+`QUEUE_TRAIN_CONFLICT` for a pin that does not merge, and otherwise prints
+`MERGE_CHECK: T1..T<k> merge clean onto <base>@<sha>`, so a
+`QUEUE_TRAIN_WAITING` result is also a clean dry-run merge of the pool (the
+crew template's sibling trial merge, done by the tool). gstack's own block fills at 5 PRs or one hour (it was 5 PRs or
+three hours until 2026-10-26, which left READY PRs waiting most of a day, then 3 PRs or one hour until 2026-10-31). The same pins on the same base return the live train
+instead of a second one; `train build --train <nonce>` resumes a train from
+its record. Refusals, all before any spend: `QUEUE_TRAIN_UNTRUSTED` (a fork
+head), `QUEUE_TRAIN_MOVED` (a head moved from its pin),
+`QUEUE_NOT_READY` (no READY receipt at that head, or the
+[land check](#land-check) says no), `QUEUE_TRAIN_CONFLICT` (the printed
+`QUEUE_TRAIN_CONFLICT: train <id> stopped at #<pr> (conflicts: <files>) after
+merging #<a>,#<b>; nothing dispatched, no branch pushed; fix: …` line names
+the build without that PR) and `QUEUE_TRAIN_FREE_RED` (free tests red,
+missing, cancelled or on another SHA). In a merge, the version file takes the
+prefix's side, a manifest or npm lockfile conflict merges three-way with the
+prefix's version (so a pin's dependency edit survives), and the CHANGELOG
+merges by section, since the stamp at merge rewrites them; a PR whose CHANGELOG drops or renames a released heading (or
+carries a released entry's text in a section of its own) is a CHANGELOG
+conflict, never merged with the damage, except the stacked child whose parent
+was released since their merge base, which `mergeChangelogs` carries (see *A
+stacked child whose parent merged earlier*, below). READY receipts and train records are
+keyed on origin's GitHub owner/repo, so lanes whose origin uses another URL
+form (git.capy.ai, ssh, a token URL) share the coordinator's queue.
+
+**3. Coordinator: status and verdict.**
+
+```bash
+gstack-ship-queue train status [--train <nonce>]
+gstack-ship-queue train verdict --train <nonce>
+```
+
+`status` never spends. When a dispatch was attempted but its run never showed
+up (`QUEUE_TRAIN_DISPATCH_UNKNOWN`), it lists the workflow's dispatch runs and
+either adopts the run carrying the nonce or marks the dispatch `absent`; only
+an absent dispatch is sent again, by `train build --train <nonce>`, under the
+same nonce. `verdict` reads the run, its record and the `full_gate_check`
+check: `GREEN` only for a complete census bound to the train nonce, head and
+tree; `QUEUE_TRAIN_PENDING` while it runs; `QUEUE_TRAIN_INCOMPLETE` for INFRA
+or INCOMPLETE panels, unbound, partial or cancelled shards, a slice killed
+before upload, or no record (never green); `QUEUE_TRAIN_RED` with the red
+cases.
+
+**4. A red train: bisect, then at most one rebuild.**
+
+```bash
+gstack-ship-queue train bisect --train <nonce> --spend-cap 5 --dry-run
+gstack-ship-queue train bisect --train <nonce> --spend-cap 5
+gstack-ship-queue train rebuild --train <nonce>
+```
+
+The bisect dispatches the red cases (`cases`) on every prefix T0..Tk
+(`prefix_shas`; for a [stamped train](#train-land), T0 and S_1..S_k, the
+chain its gate ran), one trial each, after checking every prefix is an ancestor
+of `train/<nonce>` (`QUEUE_TRAIN_PREFIX_INVALID`). It reserves every
+case×prefix trial (unknown costs at `trial_reservation_usd`) and launches only
+the prefixes that fit the cap (`QUEUE_TRAIN_BISECT_CAPPED`; completed prefixes
+are kept and a rerun with a higher cap runs only the rest). Rerun it to read
+the results. The pattern decides: `ATTRIBUTED #<pr>` only when monotone
+(green before, red from that PR on), and `NEXT:` builds the train without it;
+red on every prefix with T0 included is `QUEUE_TRAIN_RED_ON_MAIN` (fix forward
+on main first); anything else is `QUEUE_TRAIN_UNATTRIBUTED`. An all-green
+bisect earns exactly one unchanged rebuild (`train rebuild`, reporting both
+runs); a non-monotone pattern earns none and goes to a repair lane. Every
+other rebuild is `QUEUE_TRAIN_REBUILD_REFUSED`, and a second red stays red.
+An INFRA/INCOMPLETE-only census earns the single re-dispatch
+EVAL_POLICY.infraRedispatch allows: `train rebuild --train <nonce> --infra`.
+The rebuild-once rule lives in the train module beside that constant until
+EVAL_POLICY records it. Bisect results never turn a train green.
+
+**Stamping a slot.** When the slot is called, the lane stamps it at main plus PATCH. Slot 1's pin applies cleanly to main. From slot 2 on, main already carries the earlier slots' stamps, so the pin conflicts on CHANGELOG.md and GitHub can't merge it. The lane merges main into the pin first, then stamps:
+
+```bash
+git fetch origin main
+git merge --no-ff --no-commit origin/main        # expect a CHANGELOG.md conflict only
+bun --no-env-file --config=/dev/null --tsconfig-override=/dev/null -e "import { mergeChangelogsWithNotes } from './lib/changelog-check'; import { spawnSync } from 'node:child_process'; import { writeFileSync } from 'node:fs'; const s = (n) => spawnSync('git', ['show', ':' + n + ':CHANGELOG.md'], { encoding: 'utf8', maxBuffer: 1 << 26, timeout: 30000 }).stdout; const m = mergeChangelogsWithNotes(s(2), s(3), s(1)); for (const n of m.notes) console.error('CHANGELOG: carried as a Gate integrity correction: ' + n); if (!m.text) { console.error('CHANGELOG needs a hand merge'); process.exit(1); } writeFileSync('CHANGELOG.md', m.text);"
+git add CHANGELOG.md && git commit --no-edit
+gstack-restamp --next --base main --pr 42 --expect-base <main sha> --expect-order <order> --allow-repo-commands   # stages what it writes (STAGED:)
+git commit -m "v<X> stamp" && git push
+```
+
+A conflict in any file other than CHANGELOG.md means the merge isn't the train's prefix. Stop and report it. When the helper says the CHANGELOG needs a hand merge, take main's CHANGELOG unchanged and put your own entry above it. `verify` accepts the resulting head because it contains main and its tree equals T<i> modulo stamps, with its CHANGELOG judged as main's plus lines your pin added, however the conflict was resolved; the `head:` line says "T<i> with main merged in".
+
+**The stamp commit is the base merge plus the stamp files, never a fifth.** The
+restamp writes the version files, the CHANGELOG, the `release_outputs` and the
+`stamp_paths` lines the branch itself added (gstack: `CHANGELOG.md`, `VERSION`,
+`package.json`, `agents-digest/gstack-AGENTS.md`, and a `*_KEY_VERSION` the PR
+introduced). A line the base added since the pin's fork point is the base's,
+whether the base merge is committed or still staged (`stage stamp_paths` says
+"N line(s) the base added since the fork point are the base's"; train 24,
+2026-10-27, moved main's `DOCS_CAPS_KEY_VERSION` in both slots before this
+rule). Restamp stages what it writes and prints `STAGED:`; commit what restamp
+staged. A file the slot call does not name is not a stamp: `git restore --staged
+--worktree` it and report it. A stamp file holding unstaged edits of your own refuses before
+anything is written (`RESTAMP_UNSTAGED_EDITS`), and a staging failure leaves the
+files written for the noop rerun to stage (`RESTAMP_NOT_STAGED`), so a bare
+commit after a `--no-commit` base merge can no longer drop the stamp (#3527). The tree receipt refuses such a move after the fact
+only while the moved version is older than the base's at the build, so the
+restamp, not the receipt, is what keeps the base's key in place.
+
+**Size caps.** Every carved skill, `/gstack-ship` included, has fixed caps in
+`test/helpers/carve-guards.ts`; nothing re-pins them at the slot.
+
+**A stacked child whose parent merged earlier.** When the pin was stacked on a
+PR that squash-merged in an earlier slot or train, the base merge conflicts
+beyond the CHANGELOG wherever the parent's squash and the pin touched the same
+lines. Take the pin's bytes for those files: `verify` checks the tree against
+T<i>, the train's own merge of that pin, so the parent's content is already in
+the prefix. The CHANGELOG is `mergeChangelogs`' job and needs no hand merge for
+this shape: the pin's `[Unreleased]` still holds the parent's entry (as forked,
+maybe edited) while main carries it under a released heading the merge base
+lacks, so the parent's lines leave the child's section and each edit the child
+made to them becomes a `- Correction to the <version> entry below: "<old>"
+should read "<new>".` bullet under the child's own `### Gate integrity` (the
+one-liner prints each carried correction). The released entry stays main's byte
+for byte, and `verify` accepts those bullets as the pin's own lines because
+the tool writes them. A pin that does not carry base can still be refused here
+(`ours's Unreleased section holds released <version> text`): that is the
+GSTA-67 shape, a released heading dropped by hand, and stays a hand merge.
+
+**A generator change on an unstamped head.** A release output such as
+`agents-digest/gstack-AGENTS.md` is stamped at the slot, and an unstamped PR
+changes it the ordinary way, which is to edit the generator, regenerate at the
+branch's own `VERSION` (its merge base's), and commit both. CI's Version Gate
+regenerates the output at that VERSION and reads a byte-identical result as
+unstamped ([what /gstack-ship reads](#ship), since 1.91.237.0); the freshness test
+compares against the checkout's VERSION, so it passes before and after the
+slot's restamp regenerates the file at the new version. Never revert a
+regenerated output to the base's bytes to get past the gate (#3434 did, on a
+gate older than that rule, and shipped a stale digest line until its merge).
+
+**5. Coordinator: verify, merge, verify again.** For each slot in order:
+
+```bash
+gstack-ship-queue verify --pr 41 --train <nonce>   # MERGE_CONDITION: sha=<head>
+# merge #41 with that expected head; gstack-restamp stamps it at merge
+gstack-ship-queue verify --pr 41 --train <nonce>   # VERIFY_TRAIN: #41 merged; main's tree is T1 …
+```
+
+Before a merge, main's tree must equal the prefix before the PR modulo stamps
+and the PR must be at its pin (stamps aside) or contain main and be T<i>
+modulo stamps (its pin with main merged in; its CHANGELOG must be main's with
+only lines from the pin's own CHANGELOG diff, or lines `mergeChangelogs`
+writes for that pin against main, above it); after it, main's tree must equal
+the prefix after it modulo stamps, or differ from it in the CHANGELOG alone
+while being its own first parent's CHANGELOG (the main the pre-merge verify
+saw, itself the prefix before modulo stamps) plus the PR's own entry under the
+same rule. One CHANGELOG rule applies before and after, so a head the pre-merge
+verify accepted confirms after its squash merge with the same CHANGELOG, and a
+stacked child whose one `[Unreleased]` became two released sections is not a
+mismatch (train 24, 2026-10-27, froze on exactly that). Before
+`MERGE_CONDITION`, the head must also carry its own stamp: its `VERSION` above
+main's, and its CHANGELOG headed with that version directly above main's top
+release, with no `[Unreleased]` section main does not have; otherwise
+`QUEUE_TRAIN_UNSTAMPED` names the rule and both versions (train 33 merged #3527
+under #3526's version without it). verify prints `STAMP_VERSION:` from the head
+itself. A post-merge confirmation needs GitHub to report the PR MERGED: an open
+PR whose stamp-only diff already matches main (a release-only PR, #3530) takes
+the pre-merge path, and any other open or unreadable PR refuses
+`QUEUE_PROOF_MISSING` without freezing, as does a verify that could not read
+the PR's current head (`--no-fetch` or a failed fetch) instead of judging the
+unstamped pin. Anything else is
+`QUEUE_TRAIN_TREE_MISMATCH` (or `QUEUE_TRAIN_MOVED`). When nothing of the train
+has merged, that is a plain refusal, and a new train is built on current main. When
+earlier slots already merged, main holds a prefix no gate covered on its own,
+so verify freezes the queue (under `merge: direct`, where only the main
+backstop freezes, see [direct freeze](#direct-freeze)). The freeze goes to local state and the notes ref
+first, then the full gate is dispatched on main's SHA at once (the backstop),
+and the `QUEUE_TRAIN_FROZEN:` line lists the merged PRs, main's tree and the
+backstop run. A slot GitHub reports MERGED counts as merged in that record,
+verified tree or not, so the rebuild after the repair never seats it again
+(the reason says "merged on GitHub without a verified tree"); a first slot
+whose squash GitHub reports MERGED but whose tree fails the post-merge check
+freezes the same way, since main already holds the unverified squash. The
+record comes from the one GitHub read that decided to freeze, never a second
+one: a slot that read MERGED stays merged even when GitHub stops answering
+before the record is written, and a slot unreadable beside a merged one is
+left out of `unmerged`, recorded under `unreadable` and printed on an
+`unreadable:` line; the `NEXT:` after the repair names it (`gh pr view <n>
+--json state,headRefOid (unreadable at the freeze: #<n>@<sha>); seat each
+that is OPEN in a train`).
+When every slot of the train already merged on GitHub and main's SHA is a
+prefix another train's verify confirmed (read after the notes ref, so a
+machine that never ran that train still sees it), the mismatch says nothing
+about this train: verify refuses with `QUEUE_TRAIN_STALE` and `NEXT:
+gstack-ship-queue train prune --stale --train <nonce>`, freezing nothing and
+dispatching no backstop (train 24's record froze the queue that way on a main
+train 28 had verified, #3519). Only a verify that fetched main takes this
+exit: under `--no-fetch` the local main may be older than GitHub's, so the
+mismatch freezes as before. When
+whether a slot merged on GitHub cannot be read, verify refuses
+(`QUEUE_PROOF_MISSING`, "whether #<n> merged on GitHub could not be read")
+and asks to be rerun once `gh pr view` answers; an unreadable state is never
+"nothing merged". While frozen, ordinary trains and other trains' merges are refused
+(`QUEUE_TRAIN_FROZEN`). Admit one repair PR at its exact head:
+
+```bash
+gstack-ship-queue train build --repair --prs 44@<sha>
+```
+
+It runs the normal free tests, full gate and verification on main plus the
+repair. When verify confirms the repair merged, it prints `FREEZE: cleared`
+and `NEXT:` builds a train of the PRs still unmerged.
+
+**5b. Coordinator: after the merge.** `gstack-ship-queue verify --post-merge
+<sha> [--timeout <s>] [--checks <a,b>]` (the merged commit's full 40-character SHA) watches
+every check run attached to it (the push workflows: free tests, the Windows
+subset, the main backstop) and every commit status until none is still
+running, prints one `CHECK: <name> <conclusion>` per check and
+`POST_MERGE: <sha12> green|red|pending|none (passed= failed= pending= skipped=)`.
+Green needs at least one completed check and no failure; `neutral` and
+`skipped` (the backstop superseding itself) count as skipped; a pending
+commit status keeps the commit pending and a failed one makes it red. A
+failure is `QUEUE_POST_MERGE_RED` naming the checks; a timeout (default 2700 s) is
+`QUEUE_TRAIN_PENDING` with the same command as `NEXT:`. With `--checks` (a
+workflows gate's `post_merge_checks`), each named check must also run and
+succeed: one that did not succeed is `QUEUE_POST_MERGE_RED`, and one that
+never ran is `QUEUE_TRAIN_PENDING` at the timeout. It keeps no process
+state, so rerunning it after a machine restart continues the watch.
+
+**6. Clean up.** `gstack-ship-queue train prune [--train <nonce>] [--dry-run]`
+deletes the `train/<nonce>` branches of merged, superseded and dropped trains
+(`WOULD-DELETE:`, `DELETED:`, `GONE:`). `train prune --stale` also settles a
+`merging` or `green` train whose every PR is MERGED or CLOSED on GitHub (its
+PRs landed through another train or by hand): it logs each PR's state on a
+`STALE:` line, marks the record `stale` and deletes its branch; a train with an
+OPEN PR is kept (`KEEP: … still needs the train`). The same run deletes every
+`screen/<pr>-*` scratch branch whose PR is MERGED or CLOSED and keeps one whose
+PR is still OPEN. `train forget --train <nonce> | --receipt
+<pr>@<sha> [--dry-run]` removes one record (a settled train with its attempts,
+or one READY receipt) from local state and from `refs/notes/gstack-trains`
+with an exact lease on the notes ref, printing `FORGET:` then `FORGOTTEN:`; a
+train that is still building, running or merging (`built`, `pushed`,
+`free-pending`, `free-green`, `dispatch-unknown`, `dispatch-absent`,
+`gate-pending`, `merging`) is refused; a rejected lease removes nothing and
+restores the local notes ref.
+
+**Following a train without a daemon.** `gstack-ship-queue train watch --train
+<nonce> [--timeout <s>]` is the one resumable follow command: it reads the
+record, runs the step its state asks for (`train build --train` to push, run
+the free tests and dispatch the gate; `train status` to settle an unconfirmed
+dispatch), waits for the pending run by polling gh, reads the verdict and
+prints the last step's `NEXT:`. It never dispatches anything the record would
+not dispatch on its own, so rerunning it after an interruption continues from
+the record (`WATCH:` lines say what it did; a timeout, default 7200 s, is
+`QUEUE_TRAIN_PENDING` with the same command as `NEXT:`; `--free-timeout <s>`,
+default 2700, bounds the wait for the free tests).
+
+**Screens are read from the run.** `ready --screen` and `verify --pr <n>
+--screen` read a dispatched screen's verdict from the run's own artifacts
+(`gate-binding-a<attempt>`, `report-verdict-a<attempt>`), never from a lane's
+prose, and record it in the READY receipt (`screen.verdict`): `SCREEN_VERDICT:
+#<n> run <id> GREEN|RED|NOT-RUN|INCOMPLETE [red=…] [flaky=…]` plus one
+`FLAKY:` line per rule-16 flaky case. `PENDING` is a run still going,
+`UNKNOWN` one the queue cannot read, and `INCOMPLETE` a finished run that bound
+no verdict (its report job did not finish): `ready --screen` dispatches afresh
+instead of following it, `verify --screen` refuses it (`QUEUE_PROOF_MISSING`)
+and `train build` seats the pin unscreened, as for `NOT-RUN`. A RED screen refuses `ready` under
+either choice, is never re-dispatched at the same merge SHA and is not seated
+by `train build`, whose `NEXT:` names the build without that PR
+(`QUEUE_SCREEN_RED`); a run that concluded success with no slice (its route
+job found the head superseded or the plan selected nothing) is `NOT-RUN`:
+`verify --screen` refuses with `QUEUE_SCREEN_NOT_RUN`, `ready --screen`
+dispatches afresh instead of following it, and `train build` seats the pin
+unscreened with a `SCREEN: … counted as not-run` line. When GitHub's
+`refs/pull/<n>/merge` lags the PR head or is missing, `ready --screen` plans
+the screen on a scratch merge of the head onto the base, pushed as
+`screen/<pr>-<head12>` (`SCREEN_MERGE:` names it; `prune --stale` deletes it
+once the PR merged or closed); only a real conflict with the base (or a remote
+whose refs cannot be listed) is `QUEUE_SCREEN_STALE_REF`.
+
+**Stacked tests before the gate.** `train build --prs … --dry-run --stack-tests
+[--stack-tests-command "<cmd>"]` runs each PR's new test files (added relative
+to the base, with a name ending in `.test`, `_test`, `.spec` or `_spec` and a
+JS or TS extension, bun's own rule, so a helper or fixture under `test/` is not
+one) on the integrated prefix that includes it, T<k>, in a scratch worktree, and prints
+`STACK_TESTS: #<pr> T<k> <n> new test file(s) pass|FAIL (<files>)` or `no new
+test files`. When git cannot list the files a PR adds, the line is
+`STACK_TESTS: #<pr> T<k> FAIL: cannot list the test files it adds: <git error>`,
+since an unread list is not an empty one. A failure is `QUEUE_TRAIN_STACK_RED` (nothing written, pushed or
+dispatched): the tests pass on the PR head alone only because nothing before
+it in the train had changed what they read, so fix them against that prefix or
+reorder with `--order`. The default command is `bun --no-env-file
+--config=/dev/null test` with the files appended.
+
+**Escape hatches.** Remove the `train` block on the base branch to return
+every lane to the per-PR queue at once. `--urgent` ships one PR alone,
+`--no-screen` skips the paid screen, `--broad` widens it to the full PR selection,
+and `train build --prs <list without it>` drops a PR at any step.
+
+<a id="release-gate"></a>
+## `release_gate`: the paid gate on main every 8 hours
+
+Trains gate each batch of PRs, and the main backstop gates every push. The
+release gate replaces the backstop with one paid gate at most every
+`cadence_hours`, on the newest commit that could be released. The first gate runs
+every case. A later one runs only the cases a change reaches and the cases that
+have not passed yet, and reuses every other pass. It
+feeds the stable release (docs/releases.md) and never writes `stable` itself:
+`crew/scripts/release-cut.ts` stays the only writer, with its floors (72 hours, 24
+for an important change) and its security and regression exceptions unchanged.
+
+The surface is off unless main's `.gstack/ship-policy.json` declares the
+block, with `min_gstack_version` at least the release that introduced the key
+(validation names it):
+
+```json
+"release_gate": {
+  "cadence_hours": 8, "gate_workflow": "evals.yml", "branch": "main",
+  "stable_ref": "stable", "check_name": "main-backstop"
+}
+```
+
+Every field is required. `cadence_hours` runs from 8 (the workflow's
+schedule) to 168. `check_name` is the check run release-cut reads as gated,
+so gstack keeps `main-backstop`. Two older fields, `on_red` and
+`bisect_spend_cap_usd`, are accepted and do nothing. gstack's own policy still
+carries them, because releases up to 1.113 refuse a block without them.
+
+**What runs.** `.github/workflows/release-gate.yml` fires every 8 hours and
+on a manual dispatch from main. Without the block it stops after a git-and-jq
+policy read, so no paid work starts and nothing is written. With the block it runs
+`gstack-release-gate run`, which:
+
+1. first finishes any fresh open gate unconditionally (any pending gate, with
+   or without a recorded run id, or a late run
+   found for a fresh unconfirmed dispatch), even when `--sha` is passed, so
+   concurrent merges never orphan a verdict or start a duplicate paid run
+   (`--skip-open-gates` is the explicit escape hatch to skip open-gate
+   reconciliation). An open gate older than three cadences stops holding up
+   subsequent candidates;
+2. when `changelog_fragments` is configured, selects the newest first-parent
+   commit in `(stable, main]` that could be released: no changelog note waits
+   in `changelog.d/`, and its `VERSION` is above `stable`'s. A commit above the
+   release commit that adds no note, such as a fix to a test, counts, so it needs
+   no second version. If there is none, it skips and dispatches nothing. An
+   explicit `--sha` that cannot be released, or sits behind `stable`, is refused.
+   When `changelog_fragments` is absent, it gates main's head once main has moved
+   since `stable` or the last gate. Skips when the last gate is younger than
+   `cadence_hours` (`--ignore-cadence` overrides only the age);
+3. writes a `release` record (`gstack-trains:release:<repo>:<sha>`) with its
+   pre-persisted nonce to `refs/notes/gstack-trains` before it dispatches, and
+   records `dispatched_at` after dispatch succeeds (stopping and printing the
+   nonce if the post-dispatch save fails). On resume, uncertain sends are
+   reconciled by nonce across all workflow-run result pages with a 120-second
+   clock-skew margin (failing closed if pagination is truncated past GitHub's
+   1,000-result filtered cap); a pending record without `dispatched_at` waits
+   through a minimum indexing delay, dispatches only on a complete negative
+   search, and caps repeated dispatch failures at two attempts;
+4. dispatches the gate on `branch` with `expected_sha` pinned to the
+   selected commit ([what it runs](#release-gate-reuse)) and reads its verdict, `tested-sha.txt`, and flake
+   records. On a default-branch `workflow_dispatch`, `evals.yml` verifies
+   fail-closed in `route` that `expected_sha` is a full 40-hex ancestor of
+   `github.sha`, checks out exact `expected_sha` across every job
+   (`build-image`, `plan-slices`, `eval-slices`, `rerun-plan`, `eval-rerun`,
+   and `slices-report`), and records the checked-out revision in
+   `tested-sha.txt` so concurrent merges on main never hijack or abort the
+   run. A case that failed once and passed its one rule-16 rerun is green
+   and is listed as flaky;
+5. records GREEN, RED or INCOMPLETE. GREEN needs the run's success, a
+   report that says GREEN, and `tested-sha.txt` matching the expected commit
+   (a missing report artifact, a revision mismatch, or a missing
+   `tested-sha.txt` while `run.head_sha` differs from the expected commit is
+   INCOMPLETE). A
+   dispatched run that never appears within the confirmation window records
+   `INCOMPLETE` (`dispatch_unconfirmed`) and is excluded from automatic
+   re-dispatch while later runs keep following its saved nonce for late
+   verdicts; any other INCOMPLETE gate is re-dispatched once by the next run,
+   then left for a person;
+6. on RED, runs the failing cases on `stable`'s commit. A case that fails there,
+   and fails its one rerun there too, is not new: the record lists it under `existing_red`, the gate prints
+   it for the release notes, and it does not hold the release. When every failing
+   case is like that and every other case has a result, the record is GREEN. A
+   case that passes on `stable`, that could not be run there, whose rerun was lost,
+   or that failed there because of the provider (rejected credentials, an API
+   error, a stalled stream) is new and stays in `red_cases`;
+7. publishes `check_name` on the gated commit from a separate job that holds
+   `checks: write` and runs no repository code: success for a green gate,
+   failure for a red one, and neutral when the gate has no verdict yet (still
+   running at the budget, or incomplete), so a later green on the same commit
+   is not undercut by an earlier failure. A run that fails before it has a
+   commit to gate (a refused policy, unreadable notes, an unresolved branch)
+   publishes no check run, so it fails the workflow job instead. That failed
+   job is a red check run on main's head, so release-cut refuses that commit
+   until a later release-gate run on it succeeds (release-cut reads the
+   latest check run of each name).
+
+<a id="release-gate-reuse"></a>
+**What a gate reruns, and what it reuses.** When an earlier commit on the same
+history already has a GREEN or RED record, the gate passes the closest such commit to
+`evals.yml` as `rerun_from`. The planner then selects every gate case that uses a
+file changed since that commit, plus the cases that commit did not pass and any
+that failed on a commit in between. If one of those cases is no longer in the gate,
+the full gate runs, and the release notes name the removed case. A fix to
+one test runs that test. A fix to product code runs the cases that use it. A
+version stamp runs nothing. A change to a file every case shares, or to one the
+planner cannot place, runs the full gate, and so does a commit whose planner is
+older than this option.
+
+The record says where each pass came from. `passes` lists every commit and run
+whose passes count, the cases taken from it, and why they still count: `no file
+they use changed in <old>..<new>`. The gate prints the same as `RELEASE: reused
+passes from …`. A gate that gave no result for a case it planned or owed is INCOMPLETE,
+never GREEN. The results come from the run's `collector-outcomes.json`, not from
+its printed report: a case that never ran, that failed on infrastructure or whose
+panel is incomplete has no result, and a run with a problem that no case explains
+passes nothing. Reused passes do not expire, so a change outside the repository (a
+model, an installed CLI) is not caught until a full gate runs.
+
+**What release-cut reads.** A GREEN release record on a commit counts as
+gated, the same as a successful `main-backstop` check run. A RED one publishes
+that check as a failure, which keeps out its own commit and no other. Land the
+fix and gate again with `gstack-release-gate run --ignore-cadence`, or dispatch the
+workflow. There is no other hold to clear.
+
+**The per-push backstop stands down.** `evals-main-backstop.yml` keeps its
+push trigger. While the block is set, its policy step reports `train=false`,
+so a push dispatches no gate, freezes nothing and publishes no check run. Main
+is never gated twice. Trains keep running until the train lane retires them.
+
+```bash
+gstack-release-gate run [--dry-run] [--sha <sha>] [--ignore-cadence] [--skip-open-gates]
+gstack-release-gate status     # the newest record, its new failures if any, pending commits
+```
+
+Common flags: `--repo`, `--policy <file>` (read the block from a file instead
+of main, for a dry run or a proof before adoption), `--remote`,
+`--summary`, `--outputs`, `--poll-seconds`, `--budget-minutes`. Every line
+starts with `RELEASE:`. Exit 0 means gated, skipped, inert or a dry run; 1
+means red, failed, incomplete or a refused policy; 2 is a usage error.
+
+**Escape hatch.** Remove the block on main. The per-push backstop gates the
+next push again, and release-cut reads its check runs as before.
+
+<a id="ship"></a>
+## What `/gstack-ship` reads from it
+
+`/gstack-ship` runs `show-effective --base <base>` and follows its `ship:` lines,
+which carry the workflow consequences the skill prose would otherwise spell out:
+
+| Line | Effect |
+|---|---|
+| `ship: history merge-only: …` | never rebase, squash or force-push; `check-history --plan <merge\|squash\|rebase>` refuses a rewrite plan (`HISTORY_POLICY_VIOLATION`, exit 3) |
+| `ship: queue_mode stamp-at-merge: …` | write no version; the merge stamps it |
+| `ship: gate_command: …` | the repository's own full check before a merge |
+| `ship: merge direct: …` | when the person asked for the merge, `gstack-ship-queue land --pin <sha>` does it |
+| `ship: bump patch: …` | never ask for a minor or major version; patch or micro by size |
+| `ship: bump never: …` | keep the version; `gstack-ship-release version` refuses `--bump`, and a branch that moved VERSION stops until it is put back |
+| `ship: bump ask: …` | a minor or major version is the owner's choice; `--keep-current` keeps VERSION, and in a session no person answers any bump waits for `--answer` |
+| `ship: docs caps: …` | `gstack-ship-receipt docs-caps` must pass before the push |
+| `ship: base_red: …` | `gstack-base-red classify` tells whether a failure is the base branch's own ([base_red](#base-red)) |
+| `ship: plan_record <mode>: …` | the description needs a `Plan:` line |
+| `ship: preregistration: …` | `gstack-evidence ancestor --from-policy --base <base>` must print only `ANCESTOR: ok` before push |
+| `ship: release_tool: …` | the command runs only inside `gstack-restamp` (staging worktree, outputs confined to `release_outputs`) |
+| `ship: changelog_fragments <dir>: …` | write no version; the entry goes in `<dir>/<branch-slug>.md` (its text only, `bump:` front matter only when the change warrants more than the policy bump), never an `[Unreleased]` section; `gstack-ship-queue land` assigns the version; see [changelog fragments](#changelog-fragments) |
+
+<a id="land-check"></a>
+## The land check: three questions before a merge
+
+`gstack-land-check --pr <n> --sha <commit>` answers whether a pull request can
+merge at one exact commit. It asks three things:
+
+1. **Did the tests pass on this commit?** Every check GitHub requires has to be
+   green there. A commit nobody ran them on is a no.
+2. **Is a serious finding, a hold or a rejected approval open?** Findings and holds
+   are comments on the pull request, so they stop it from any machine. A description
+   that holds what looks like a key is a no as well.
+3. **Did a change that can't be undone get its second look?** The author says which
+   it is in the description: `This can be undone by <how>.` or
+   `Can't be undone: <harm>`. A change that can be undone needs no reviewer. One
+   that can't needs somebody else, named, who read this code: a later commit that
+   changes only tests, documents or what came from the base keeps that look. If the
+   description says nothing about it and the change adds a statement that deletes stored
+   data, the check asks for one of the two lines.
+
+The first line is `LAND_CHECK: yes|no pr=<n> commit=<sha>`, then one line per
+question; a no ends with `reason:` and `fix:`. Exit 0 only for yes, 1 for no, 2 for a
+wrong command line. Anything it can't read (GitHub, git, a damaged comment) is a no,
+never a yes. It works in a checkout that holds only the newest commit.
+
+[review/second-look.md](../review/second-look.md) says who to ask, how to record what
+they found (`brief`, `record`, `add`) and what closes a finding (`close`). `hold` and
+`lift` set and lift a hold. There is no limit on how often a change is read. In a
+repository that isn't private, a comment names the file and line and an ID; what goes
+wrong stays on the machine that recorded it.
+
+Comments count when their account can push to the repository. The check takes their word
+for who read the code and which test failed: it catches a step somebody forgot, not a
+teammate who lies. To trust another account,
+an app that posts for your agents for example, name it in `.gstack/land-check.json` on
+the base branch:
+
+```json
+{ "trusted_accounts": ["capy-ai[bot]"] }
+```
+
+Name only accounts that nobody outside your team can make post here: such an account can
+close findings and lift holds. What any other account writes on the list doesn't count,
+and the check prints a `warning:` that names it.
+
+On Capy (`GSTACK_CAPY=1`) the command never comments through `gh`, which is signed in as
+the owner. It writes the comment to a file and prints a `HOST_PUBLISH:` line; post that
+file's exact text with Capy's own comment tool, then ask the check.
+
+`gstack-ship-queue ready`, `verify --pin`, `land` and the merge train ask the second
+and third question again right before they act, beside their own CI check. A release or a
+wave is asked like any other pull request: a wave that carries a deletion needs somebody
+to read the merged result. For a pull request from a fork, or by an author who
+can't push any more, the description can ask for a
+second look and can't stand in for one; record the look, or say so yourself in a comment
+with `gstack-land-check record`. The same goes for a pull request that was moved to
+another base after somebody read it.
+
+Older gstack versions kept receipts, review rounds and review logs. None of them
+blocks a merge any more, except a hold the owner typed. A finding an older gstack left
+open isn't on the list; when a description still carries a receipt, the check prints a
+note, and `gstack-land-check add` puts such a finding on the list. The check can't see a
+review that ran in a shell where gstack was never loaded.
+
+<a id="ship-receipt"></a>
+## Receipts from older versions
+
+Older gstack versions wrote a ```` ```gstack-ship-receipt ```` block into the pull
+request's description: who read the change, in how many rounds, on which commit. No
+command writes one any more and none needs one. An old block neither helps nor blocks a
+merge; `gstack-post` keeps it when it reposts a description. The one command left under
+that name is `gstack-ship-receipt docs-caps --base <base>`. `/gstack-ship` runs
+it when the policy has `docs.caps`: it prints one `DOCS_CAP: <path> <bytes>/<max> ok|over` line per `docs.caps` entry in
+`origin/<base>`'s policy (`absent/<max> over` for a file that isn't there) and exits 1 on
+any `over`. Trim the file; don't raise the cap in the same pull request. `--policy <file>`
+is for a repository that is writing its first policy.
+
+<a id="review-exclude-paths"></a>
+## `review_exclude_paths`: files a reader doesn't get
+
+A pull request with results can carry thousands of data files that nobody needs to read
+line by line. `review_exclude_paths` lists git glob pathspecs:
+
+```json
+{ "review_exclude_paths": ["receipts/**"], "min_gstack_version": "<your gstack version>" }
+```
+
+`gstack-land-check brief` then names the matching files that changed and leaves their
+lines out of what the reader gets. Every matching file is left out, code included, so
+list only data.
+
+- **Read from the base only.** A branch can't take its own files out of its review. Land
+  the setting, and any secrets `allowlist` entry the data needs
+  ([pregate.md](pregate.md#allowlist)), in a small pull request before the data arrives.
+- **Git's glob rules.** Each pattern starts at the repository's root: `receipts/**` is
+  everything below it, `*.csv` only the root's own files, `**/*.csv` every one. Up to 256
+  patterns of at most 256 characters.
+- **A broken list doesn't stop anything.** When the only errors in a base policy are in
+  this list, the list is set aside with a warning and every file is read.
+
+<a id="readers"></a>
+## `readers`: what readers may not fetch or open
+
+A repository that holds sealed data says what no reader of a second look may reach:
+
+```json
+{ "readers": { "forbid_fetch": ["github.com/example-org/beam", "huggingface.co"], "forbid_paths": ["sealed/**"], "brief_note": "sealed/ is custody: never read plaintext." }, "min_gstack_version": "<your gstack version>" }
+```
+
+- `forbid_fetch`: lowercase hosts (`huggingface.co`) or `host/owner/repo`
+  (`github.com/example-org/beam`). The brief tells the reader never to fetch from them.
+- `forbid_paths`: git glob pathspecs, as in `review_exclude_paths`. Their lines are left
+  out of the brief, and the brief says never to open them.
+- `brief_note`: one line of at most 400 characters that the brief carries. A note that
+  looks like it holds a credential is `POLICY_INVALID`.
+
+`gstack-land-check brief` reads all three from the base branch. They are instructions to a
+model, not a lock: keep what must never be read out of the checkout a reader gets.
+
+<a id="security-findings-stay-private"></a>
+## Security findings stay private
+
+A pull request keeps every earlier version of its description in its edit history, and a
+security finding is often a live exposure. So `gstack-post` refuses any text that names one
+as `src/x.ts:12:security`, on every repository, whatever its visibility: a private
+repository can go public with its history. `gstack-land-check add` and `record` put only
+the file, the line and an ID on a pull request in a repository that isn't private; what
+goes wrong stays on the machine that recorded it.
+
+<a id="gate-disposition-acceptance"></a>
+**When the owner accepts a serious finding,** record it on the pull request:
+`gstack-land-check close --pr <n> --id <F-...> --by <who> --accepted-by <owner> --words "<their exact words>"`
+([the land check](#land-check)). Only the owner's own answer counts for security
+exposure, or for explicit owner-set caps and external spend; anyone else asks them first.
+
+<a id="test-lane-exceptions"></a>
+## Test-lane exceptions
+
+`gstack-evidence record-ci` refuses a test lane it takes over from CI with
+`inventory_uncovered` when a test file ran in none of the CI jobs; when bun hid it under a
+file that imports it, the refusal says so ([pregate.md](pregate.md#carry-imported-tests)).
+The owner, never the lane, can say that the lane counts anyway, at one pushed commit and
+for exactly those files:
+
+```bash
+gstack-approvals lane-exception --head <pushed head> --files <f1,f2> \
+  --reason '<why, one line>' --words '<the owner's exact words>' --by '<who granted>'
+```
+
+The command refuses a commit it can't find, a file name with a space, a reason of several
+lines, a `--by` that names gstack itself (a `GStack <Name>` crew may grant), and any grant
+while this checkout has an open `/gstack-ship` run. `gstack-evidence record-ci` uses a grant
+only at that commit, for exactly those files, and after each of them passed on its own
+here with the lane's `per_file` runner. Two lanes at one commit each need their own.
+A new push needs a new grant.
+
+<a id="base-red"></a>
+## `base_red`: a base branch that is already red
+
+When the base branch is red for a reason outside the pull request, `gstack-base-red` can
+prove it. The base branch's policy says how:
+
+```json
+"base_red": { "setup": "bun install --frozen-lockfile", "select": "bun test {files}", "timeout_sec": 900 },
+"min_gstack_version": "<your gstack version>"
+```
+
+`setup` installs dependencies in a scratch checkout (`null` when none are needed); `select`
+is the test command with a `{files}` slot that takes the failing test files, shell-quoted;
+`timeout_sec` (10–7200) bounds each command.
+`gstack-base-red classify --failures <evidence.json> --base <base> --pause` reads the block
+from `origin/<base>` (a pull request can't declare its own) and calls a failure base-red
+only when all of these hold:
+
+1. The evidence names every failure the lane reported (`total` equals the number of
+   `failures`), else `BASE_RED_UNNAMED`.
+2. The pull request changed no failing test file, and no path that a failure's signature
+   names.
+3. In scratch worktrees under the state root, `setup` then `select` fails at the base head
+   and at HEAD, each output naming the same test and the same first error line (digits and
+   whitespace normalized). A setup that fails is `BASE_RED_REPRO_ERROR`.
+
+Anything else is `IN_BRANCH`: fix it. With `--pause` a base-red result also writes a pause
+record (`PAUSE: <file>` under `$GSTACK_STATE_ROOT/ship/base-red/`, valid for 24 hours). The pull request doesn't
+land while its own CI is red: `gstack-ship-queue ready --base-red`, which used to let such
+a pull request ride behind its fix, is refused.
+
+To go on, run `gstack-base-red wait --pause <file>` in the background. On each new base head
+it reruns `setup` and `select` on the paused files and exits 0 (`BASE_GREEN: <sha>`) on the
+first head that passes. It exits 3 on its timeout (`BASE_RED_WAIT_TIMEOUT`) or when the
+pause runs out (`BASE_RED_PAUSE_EXPIRED`). Then merge the base and run `/gstack-ship` again.
+
+## What `/land-and-deploy` reads from it
+
+It runs `show-effective --base <base>` before the merge and prints one
+`VERSION_CHECK:` verdict for the PR head:
+
+| Policy | Stops when | Passes |
+|---|---|---|
+| `queue_mode: stamp-at-merge` | the head's VERSION is not the base's version plus one bump, or the changelog's top two headings at the head are not that version and then the base's top entry (`STOP stamp stale`: run `gstack-restamp --next` on the branch, push the stamp, rerun) | an exact stamp; other open PRs' tentative stamps are ignored |
+| `queue_mode: claim-at-open` (and no policy file) | another open PR holds the same VERSION, or the base is already at or above it (`VERSION drift detected`: rerun `/gstack-ship`) | any unique VERSION above the base, including a MICRO bump or one below a sibling's claim |
+
+An invalid policy, an unreadable claim list or a missing VERSION is `unavailable`:
+the skill reports it and CI's version gate is the backstop. A base at or above the
+branch VERSION still stops.
+
+<a id="stamp-at-merge"></a>
+## `queue_mode: stamp-at-merge`
+
+Under `stamp-at-merge` nothing is claimed when a PR opens. The stamp happens
+when the PR is next, from the base branch's version at that moment, through
+the repo's own release tool, across every stamp location at once:
+
+```bash
+gstack-restamp --next --base main --allow-repo-commands --pr 42 \
+  --expect-base <sha of origin/main the queue assumed> --expect-order 40,41,42
+```
+
+prints `ship, next in queue at <version>`, `STAMP_VERSION: <version>`, one
+line per stage, the diff limited to stamp files, `MERGE_CONDITION: sha=<head>`
+(pass it to the merge API's expected-head `sha` so a check-to-merge race is
+rejected by the server) and the `GSTACK_RESULT:` line. `claims: ignored
+(stamp-at-merge)` says the legacy claim reader was not consulted. When the base
+or the order moved, the result is `QUEUE_STALE` (exit 3) with the exact
+`recompute` command; nothing is written.
+
+Stages, each journaled in `.gstack/tmp/restamp-journal.json`:
+
+0. **restamp_command** (only when the policy sets it): the repo's own restamp, see [restamp_command](#restamp-command).
+1. **version**: `gstack-version-bump write --version <X>` in the staging worktree (VERSION, the manifest, npm lockfiles); skipped when `restamp_command` owns the version. The manifest gets the npm-valid three-part form, except when the policy lists it in `stamp_paths` or `stamp_files` and its copy at the base holds four parts (gbrain's convention): then it keeps the full version (`--manifest-form full`) and the stage detail says so.
+2. **release_tool**: the policy command, under the contract below. It keeps this place in the journal but runs once, after the changelog and stamp_paths stages, so it sees their output. A product file the earlier stages left changed outside the allowed set must keep its bytes (`RESTAMP_OUTPUT_OUTSIDE_ALLOWED`), and when the tool changes the CHANGELOG it is checked again: removing the file, dropping folded fragment entries or failing the heading checks refuses the restamp.
+3. **changelog**: the PR's `[Unreleased]` or old-version section moves to the top under `<X>`, above its predecessor's entry. A duplicate heading the PR introduces (`CHANGELOG_DUPLICATE_HEADING`: the headings are counted against the base's CHANGELOG at `origin/<base>` and at the fork point, so a version the base already heads twice passes as long as the PR adds no further copy) and a top entry that is not `<X>` (`CHANGELOG_TOP_MISMATCH`) are errors; the section being re-headed itself may exist only once.
+4. **stamp_paths**: exact `(was X)`, `since: X` and `vX` rewrites, plus every `stamp_patterns` template, within `stamp_paths` and `stamp_files`. A quote around X in the first two forms is part of the form and is kept as written: `since: 'X'`, `since: "X"`, `(was 'X')` and `(was "X")` move like the bare ones (the shape of a quoted source row such as gbrain's `{ since: '0.60.468.0', … }`), an opened quote must close right after X (`since: '1.2.3-beta'` and `since: '1.2.3"` are not the form, in the writer and in the tree receipt alike), and `vX` already accepts a quote before the `v`. Which X moves is decided by provenance. The branch's own tentative stamp (its VERSION when it moved past base) and `--was <X>`, when given, are each rewritten on every line of every stamp file. Beyond that, only lines the branch itself added are read, by their position in the file (`git diff --unified=0` from the fork point), so a base line with the same text, or a CRLF checkout whose diff is LF-normalized, is told apart: a stamp-form mention there of a version newer than the version at the branch's fork point is a tentative stamp and moves (this is what finds a quoted row after a lost slot and a merge of the base, since the base's release is newer than the fork point), with one limit on the built-in forms: a version newer than the one being stamped moves only when the branch itself recorded it (its version source at the fork point or at any commit in `<base>..HEAD`, every parent walked, so a train or land merge of the pin still reads the pin's own claims), because no queue handed the branch a version above the one it gets now, so a third party's `QM v0.1.15` on a line the branch added to a README in `stamp_files` stays exactly as written (GST-1245). A `stamp_patterns` slot keeps the plain fork-point bound (#3512), and a version only a slot vouches for moves inside that slot alone, never in a built-in form beside it. A third-party version between the fork point and the version being stamped is still read as a tentative stamp: keep such references out of stamp files, or out of a stamp form. So does one of the fork-point version itself (a row the branch wrote at the version it forked from instead of a next version is its own stale stamp; a branch-added mention older than the fork point stays), and when the branch has no stamp of its own because its VERSION equals the base's and its fork point is the base itself (a branch rebased onto the base after it reached X, or one never stamped) a mention of the base version on a line it added is its stale stamp and moves too, while the same version on a line the base already carries is the base's release and stays. The stage detail names both counts per file (`VERSION equals base X, so X moved only on lines this branch added and stayed on the base's own lines (<file>: N moved, M kept)`), so the stamp commit shows which lines moved and why. A line the base added since the fork point is the base's even when that diff shows it (a merge of the base on the branch, committed or still staged, brings every line the base added since the fork into the diff from the fork point, main's own release keys included): it is left out, the detail says `N line(s) the base added since the fork point are the base's, not this branch's, and stay (<file>: N)`, and a base diff git cannot run refuses the stage (`POLICY_SOURCE_UNAVAILABLE`, `cannot diff <since>..<base> for the stamp_paths stage`) rather than reading as an empty set that would move the base's lines again. The rule reads line ownership, not meaning: a branch-added line inside `stamp_paths` that means the base's own release in a stamp form (`Requires vX or later` written on a branch forked at X) moves with it, which the `--dry-run` diff and the per-file counts show before anything is written; write such a reference outside a stamp form, or keep that file out of `stamp_paths`. `--was X` is the opposite tool: it rewrites X everywhere, the base's own lines included, and re-heads the CHANGELOG section `## [X]`. Only the repo's own version width counts, so a 3-digit dependency pin in a 4-digit repo is never a candidate. The checks that accept a stamp commit read the same bound as the writer (`stampOnlyLine` with the branch's side in `lib/stamp-only.ts`): the tree receipt behind `stamp`, `verify` and the gate-ahead replay, the merge train's stamp and verify checks (each reading the slot's predecessor, the gated commit's first parent, as the base), the /gstack-ship receipt carry, and finish's route each take a moved version on a line the branch added at or above the fork-point version, and on any other line at or above the gated head's VERSION; in a built-in form a moved version above the new one must also be one the writer moves there (the gated head's VERSION on any line, a version the branch recorded on its own lines), so a rewritten third-party version reads as product (GST-1245). A branch line is named by its position in the gated file, so a base line whose text duplicates a line the branch added keeps the gated head's bound (GST-979). When the stamp keeps the VERSION (a slot that keeps its claim), only the branch's own lines may move, so a base line moved by hand is refused. The carry follows a stamp on the branch's own rows in a stamp file the branch also changed as product when every changed line of that file sits at a branch-added position, the file keeps its mode, the base did not touch it and the rest of the product diff is unchanged (`a stamp on the branch's own rows` in the carry reason, GST-980).
+5. **mirror**: tier 2; declared and validated, reported as not run.
+6. **apply**: every changed file is written to the branch only after all stages validated, each against the fingerprinted preimage; a file edited meanwhile is `RESTAMP_CONFLICT` and the applied writes roll back (rollback refuses to overwrite a file whose bytes differ from the recorded postimage).
+
+Idempotent: a second run with the same version is `noop`. `--dry-run` prints
+the full diff and writes nothing (not even the journal). `--version <X>` stamps
+exactly X; `--bump` overrides the level; `--queue-mode` overrides the policy.
+
+### Gate-ahead: `--after <pr>`
+
+A reorder is cheap only when the gate can run before the predecessor merges.
+`gstack-restamp --after <pr> --predecessor-ref <ref>` merges HEAD and the
+predecessor's head in a throwaway worktree (`.gstack/tmp/gate-ahead-worktree`),
+resolving only version-file and CHANGELOG-ordering conflicts, stamps N+1
+relative to the predecessor's version there, commits, and records
+`.gstack/tmp/gate-ahead.json` (`predecessor_head`, `branch_head`,
+`gated_head`, `gated_tree`, `version`, `evidence_branch_key`). The PR branch's
+history is never touched, so squash-history PRs stay clean. The gate runs in
+that worktree; `gstack-evidence bundle` there exports the evidence.
+
+<a id="release-tool-contract"></a>
+### The release-tool contract
+
+The release tool runs in an isolated staging worktree seeded from the working
+tree's content fingerprint (`gstack-wtree`), with the repo's ignored
+`node_modules` linked in. Its outputs are enumerated: the version files,
+lockfiles, the CHANGELOG, `stamp_paths` and `release_outputs`. A write outside
+that set refuses the whole restamp before anything reaches the branch
+(`RESTAMP_OUTPUT_OUTSIDE_ALLOWED`); a non-zero exit is
+`RESTAMP_RELEASE_TOOL_FAILED`. Preimages and postimages of every write are
+recorded in the journal. Pinning the command string does not freeze its
+implementation (`bun run release:restamp` still runs the PR's package script),
+so the receipt names the policy revision, the command, its working directory
+and the trust scope (`policy: base origin/main@<sha>` or `head (unreviewed)`).
+
+<a id="restamp-command"></a>
+### `restamp_command`: the repo owns the stamp
+
+A repo whose own tool knows its stamp locations sets `restamp_command`.
+`gstack-restamp` runs it as the first stage inside its staging worktree, a
+clean checkout of HEAD, with the allocated version as the last argument and in
+`GSTACK_RESTAMP_VERSION`. The caller's HEAD, index and worktree must be clean
+first (`RESTAMP_CONFLICT`, nothing written); the generic path keeps its
+working-tree fingerprint seed. Anything the command stages or commits in the
+staging worktree is folded back into plain edits; then output confinement
+applies as for the release tool (`RESTAMP_OUTPUT_OUTSIDE_ALLOWED`), the
+version file must hold the target version (`RESTAMP_VERSION_SOURCE`), and a
+non-zero exit is `RESTAMP_RELEASE_TOOL_FAILED`. In every failure nothing
+reaches the branch. gstack's version writer is skipped; the CHANGELOG and
+`stamp_paths` stages still run (a no-op when the tool already did the work).
+Read from the base branch and run only with `--allow-repo-commands`, like
+`release_tool`. A tool that fetches, merges the base branch or needs a version
+of its own choosing cannot run here; give it a mode that takes the version and
+writes only stamps.
+
+The command also gets `GSTACK_RESTAMP_BASE_SHA`, the release predecessor: the
+base branch commit the version is allocated after (origin/<base> for a per-PR
+restamp and for `land`, S_(i-1) for a [stamped train](#train-land)'s S_i). A repo counter that must be predecessor + 1 (a
+SAVE_VERSION, a rules number) reads its old value from that commit
+(`git show "$GSTACK_RESTAMP_BASE_SHA:<file>"`), never from the branch, so two PRs
+cut from one base never both claim the same number. Regenerated goldens go in
+`release_outputs`.
+
+<a id="changelog-fragments"></a>
+## `changelog_fragments`: entries without versions, versioned at merge
+
+With `changelog_fragments: { "dir": "changelog.d" }` on the base branch, a PR
+never edits VERSION, the manifest `version` key or a released CHANGELOG
+section. It adds one or more fragments, and the merge step assigns the
+version, so two PRs cut from one base cannot collide and no lane redoes a
+stamp after another PR merges.
+
+A fragment is `<dir>/<slug>.md`, one regular file directly in `dir`
+(`README.md` there is skipped). Its body is the entry text, exactly what the
+CHANGELOG section will hold, with no `## [x]` heading. It may open with front
+matter that raises the bump:
+
+```markdown
+---
+bump: minor
+---
+**What changed, in one sentence.**
+
+### Fixed
+- ...
+```
+
+The front matter may also mark the change important for the stable release:
+`important: security|regression|data-loss|blocker` (one value, beside any
+`bump:`; any other key or value is `CHANGELOG_FRAGMENT_INVALID`). A gated change
+with that field reaches `stable` through [the daily
+check](../crew/docs/release-cut.md#the-daily-check) once `stable` is 24 hours old, instead of
+waiting for Monday or Thursday. Mark only what the table there allows; the
+reviewer checks the claim with the diff. A READY whose fragment carries the
+field says `rides the daily cut` and names the value, and the Captain stamps a
+release PR in the same turn it lands the PR. The field does not change the
+CHANGELOG text: the fold drops front matter.
+
+The effective bump of a stamp is the highest of the policy bump and every
+folded fragment's `bump:` (`micro` < `patch` < `minor` < `major`). Fragments
+are read as Git blobs at the commit being stamped (`git ls-tree` and
+`git cat-file`, never the working tree), so a symlink, a gitlink, a nested
+path, a non-`.md` file, an empty fragment, one over 64 KiB, one carrying a
+release heading, or one whose name already landed on the base with other text
+is `CHANGELOG_FRAGMENT_INVALID`, and nothing is allocated. Only fragments the
+branch adds against the base count.
+
+**/gstack-ship.** `show-effective` prints a `ship: changelog_fragments` line, so /gstack-ship
+writes no version and writes the changelog entry as
+`<dir>/<branch-slug>.md`, linted with `gstack-prose-lint <file>` (warnings only), never an
+`[Unreleased]` section.
+
+**The fold.** `gstack-restamp` (and so `land`) concatenates the fragment
+bodies in path order above any legacy `[Unreleased]` section, re-heads both as
+one `## [<version>] - <date>` section at the top, and deletes the fragment
+files, in one stamp. Same-named `### ` subsections of the fragments merge into
+one: their unheaded entries come first, then each subsection once, in the order
+it first appears, with its entries in fold order, then the legacy text. A
+`### ` line inside a fenced block is text. Every other line is copied
+as written, and no version in it is rewritten, even when the CHANGELOG is one
+of the policy's `stamp_files`. The tree receipt, and so `gstack-pregate clear`'s
+stamp-only substitution, calls a deleted fragment a stamp (rule
+`changelog_fragments`) only when the new CHANGELOG section is exactly what the
+fold makes of the deleted fragments' bodies and any legacy `[Unreleased]` text
+(rule `changelog-fragments`); an edited fold, or a fragment deleted without
+its text, is a change.
+
+**Version Gate.** The workflow runs on every PR (no path filter), so a PR
+that touches no release file still has to prove its entry. Under the key, an
+unstamped head must keep VERSION, the manifest `version` key and every
+released CHANGELOG section at its merge base's values, and add at least one
+valid fragment (a legacy `[Unreleased]`-only entry passes during migration;
+a `[bot]` author, such as Dependabot, needs none, and neither does one that
+changes only files under a `test/` directory). Other manifest edits, a
+dependency or a script, pass. A head made by the merge step, a commit whose
+parents are [pin, base], must carry the base's version plus the effective
+bump of the fragments its pin adds; a stacked pin's parent fragment whose
+text the base already released is skipped, not counted again. Under a train policy `gstack-ship-queue
+ready` applies the same rule itself; without one, `ready` requires the head's
+checks green, Version Gate included.
+
+<a id="land"></a>
+## `gstack-ship-queue land`: the per-PR merge step
+
+`land --pr <n>` merges one READY PR whose head is unstamped. It replaces the
+lane's stamp round trip. Nobody stamps by hand; the tool makes and pushes the
+stamp commit. Steps, each journaled in
+`.gstack/tmp/ship-queue/land/<n>.json` and resumable by rerunning the same
+command. A journal that pushed a stamp whose branch was then reset to the reviewed
+pin is discarded and the pin is restamped
+(`JOURNAL: #<n>'s head is the reviewed pin …; discarding the journal and
+restamping`, GST-1245), so a reset stamp needs no hand cleanup:
+
+1. **Refuse** a fork head, a closed PR, a PR whose base is another branch, a
+   base policy with `changelog_fragments` off (`QUEUE_NOT_READY`), a pin
+   without a READY receipt (`gstack-ship-queue ready --pr <n>` records one
+   on `refs/notes/gstack-trains` once its pregate and full_e2e checks
+   pass; land checks nothing weaker), a no from [the land check](#land-check), and
+   required checks that are not green at the pin.
+2. **Lock.** Take the repository land lock, `refs/notes/gstack-land` (its own
+   ref, never the trains notes ref), by exact lease. It records the PR, holder,
+   phase and journal. A held lock is `QUEUE_LAND_LOCKED` naming the holder;
+   `--break-lock` prints the holder (`LOCK_HOLDER:`), takes over a crashed
+   holder's lock and is refused while that holder entered a push or a merge
+   less than 10 minutes ago, and for a drift lock. `train land` shares this
+   lock ([one land lock](#train-land)); a train slot's lock needs
+   `--break-train-lock` as well while its train still lands, and a `freeze`
+   lock is never broken. A refusal before the push releases the lock.
+3. **Merge and stamp.** In a scratch worktree, merge the base into the pin.
+   Conflicts in release fields only (the version file and `release_outputs`
+   take the base's side, the CHANGELOG merges by section, a manifest or npm
+   lockfile is re-merged with every side's release version set to the base's,
+   so a clean dependency edit survives) are resolved; anything else is
+   `QUEUE_LAND_CONFLICT`, nothing pushed, back to the lane. A legacy pin that
+   bumped VERSION itself has its release fields put back to its merge base
+   first and its entry re-headed `[Unreleased]` (a manifest version source
+   keeps its other edits; a symlinked release file refuses). A PR with no entry gets a
+   fragment written from its title. Then `gstack-restamp --next` folds and
+   allocates (`restamp_command` and `release_tool` need
+   `--allow-repo-commands`, as everywhere).
+4. **Push.** `commit-tree` the stamped tree with parents [pin, base] and push
+   it to the PR branch under `--force-with-lease=<branch>:<pin>`. The journal
+   keeps the reviewed pin apart from the last pushed head, so a rerun leases
+   on what it pushed and never on a head someone else pushed
+   (`QUEUE_TRAIN_MOVED`, never overwritten).
+5. **Wait** for the PR's checks on the stamp commit, polling every 60 seconds or more (lib/gh-poll.ts)
+   with the same check read the pin passed (`--timeout <min>`, default 60). `--no-wait`
+   stops after the push and prints `gstack-pr-wait <n> --until green &&
+   gstack-ship-queue land --pr <n>` to run instead.
+   CI runs for real on the stamp commit in this mode.
+6. **Merge.** Re-read the base first: if it moved, restamp from the new base
+   and push again under the last-pushed lease, at most twice
+   (`QUEUE_LAND_BASE_BUSY` on a third move, which releases the lock). Then
+   `gh pr merge --squash --match-head-commit <stamp>` (`--merge` under
+   `history: merge-only`) and confirm the base's
+   tree is the stamped tree on the base land stamped. The stamp date is taken
+   once and reused by every restamp. A rerun after GitHub merged the PR
+   (an error reply, a crash) goes straight to that tree check.
+7. **Drift.** GitHub's merge API cannot bind the base, so a merge made outside
+   `land` can slip in between the check and the squash. The post-merge check
+   then fails with `QUEUE_LAND_DRIFT` and keeps the lock.
+   `land --pr <n> --repair` opens a PR from the base whose only change is a
+   fragment for what the outside merge brought (its unfolded fragments, moved,
+   or one entry naming its commits) and records it on the lock; /gstack-ship and land
+   that PR, from any checkout, and its land takes over the drift lock and
+   releases it. A rerun of `--repair` finds the PR it already opened.
+
+`--dry-run` merges and stamps in a scratch worktree and prints the version and
+tree, taking no lock and pushing nothing.
+
+<a id="land-direct"></a>
+### `land --pin`: merge at the PR's own green head (`merge: direct`)
+
+<a id="land-normal"></a>
+#### Merge with land, even in a repo with one maintainer
+
+`gstack-ship-queue land --pr <n> --pin <sha>` is the normal way to merge a PR
+in any repository that uses gstack, including one with a single maintainer and
+nobody coordinating merges. Whoever merges runs it, with `<sha>` set to the
+commit they reviewed. It merges that exact commit or nothing, and afterward it
+checks that main holds what was reviewed.
+
+**Set two keys first.** Land reads `.gstack/ship-policy.json` from the base
+branch and refuses with `QUEUE_NOT_READY` unless both are set
+(`landDirect` in `lib/ship-queue-land-direct.ts`). Neither is on by default
+(`DEFAULT_POLICY` in `lib/ship-policy.ts` has `merge: "train"` and
+`changelog_fragments: null`), which is why land refuses in most repositories
+until someone adds them:
+
+- `"merge": "direct"` tells gstack each PR merges on its own, at its own green
+  head. Land refuses under any other value.
+- `"changelog_fragments"` makes each PR carry its changelog entry as a file in
+  `changelog.d/` instead of editing VERSION or CHANGELOG.md, so two PRs never
+  fight over the next version. `gstack-ship-queue ready` writes the READY note
+  land needs only when this key is set, so land refuses `merge: direct`
+  without it.
+
+The smallest policy that works:
+
+```json
+{
+  "merge": "direct",
+  "changelog_fragments": { "dir": "changelog.d" },
+  "min_gstack_version": "1.95.0.0"
+}
+```
+
+`min_gstack_version` is required because `merge` arrived in gstack 1.95.0.0,
+and an older gstack has to refuse the file by name rather than misread it.
+Every key you leave out keeps its default. Check the file with
+`gstack-ship-policy validate`. Land reads the policy from the base branch, so
+the PR that adds it merges by the [fallback](#land-fallback) below; land works
+from the next PR on. With PRs already open, run `land --census` first
+([migrating to fragments](#migrating-to-fragments)).
+
+**Each PR, start to finish:**
+
+```bash
+/gstack-ship                                         # tests, the changelog.d entry, the pull request
+gstack-pregate run --allow-repo-commands      # once CI is green at the head
+gstack-ship-queue ready --pr 42 --no-screen   # records the READY note land looks for
+gstack-ship-queue land --pr 42 --pin <head sha>
+```
+
+Add `--allow-repo-commands` to `land` when the policy lists
+`land.merged_checks` (below). Versions don't move per PR. When you want a
+release, `gstack-release-stamp open` opens a release PR that sets the version
+and folds the `changelog.d` entries into CHANGELOG.md, and you land it the
+same way ([the release PR](#release-stamp)).
+
+**What land already checks, so you don't.** Before it merges, land refuses
+unless:
+
+- the PR's head is still the pin (`QUEUE_LAND_PIN_MOVED`);
+- the PR is open, targets the base branch, and comes from this repository, not
+  a fork;
+- every check at the pin is green, with none pending;
+- GitHub reports the PR `MERGEABLE` and `CLEAN`;
+- no serious finding, hold or rejected approval is open, and a change that can't be undone
+  got its second look at the pin ([the land check](#land-check));
+- with `full_e2e: true`, a READY note exists at the pin.
+
+After merging, it checks that main's tree is exactly the pin merged onto the
+commit before it (`QUEUE_LAND_UNVERIFIED` otherwise). The merge is one commit
+titled `<PR title> (#n)` with the PR body's opening lines and the branch's
+trailers as its body ([the commit on main](writing-prs.md#the-commit-on-main));
+`--dry-run` prints it. A script that reads
+these before calling land adds nothing; read land's output instead. Every
+check, with its refusal code, is in [the table below](#land-direct-contract).
+
+<a id="land-fallback"></a>
+**When a repo can't use land.** Ask the read-only half of
+land, then merge pinned to the same commit:
+
+```bash
+gstack-ship-queue verify --pr 42 --pin <sha>   # the land check at <sha>; merges nothing
+gh pr view 42 --json state,baseRefName,headRefOid,mergeable,mergeStateStatus
+gh pr checks 42                                # every check passed, none pending
+gh pr merge 42 --squash --match-head-commit <sha> \
+  --subject "<PR title> (#42)" \
+  --body "<what changed for a user, why, anything the reader must do>"
+gh pr view 42 --json state,mergeCommit         # MERGED, with its merge commit
+```
+
+`verify --pin` doesn't read CI or GitHub's merge state, so the two `gh`
+reads replace those checks. `--match-head-commit` makes GitHub refuse the
+merge if anyone pushed after you checked. Use `--merge` instead of
+`--squash` where branch rules allow only merge commits. Keep the subject and
+body plain: they become main's history.
+
+<a id="land-traps"></a>
+**Known traps.**
+
+- **GitHub merge queues.** Land doesn't support them. With a queue on the base
+  branch, `gh pr merge` only queues the PR and can exit 0 even when the queue
+  later drops it, so confirm the PR reads `MERGED` instead of trusting the
+  exit code.
+- **Migration collisions.** Two PRs can add the same migration number and both
+  pass CI, and land doesn't look at migrations. The check is
+  `gstack-pregate regate --against <gated head> --bundle <evidence-bundle.json> --pr <n>`
+  with the policy's `migrations` key set, which compares the branch's new
+  numbers with main and every open PR ([regate](pregate.md#regate)).
+- **`bump`.** Without `changelog_fragments`, the default `bump: ask` stops
+  an unattended /gstack-ship at `BUMP_ANSWER_REQUIRED`, so a repo on the fallback
+  sets `"bump": "patch"`. With fragments a PR never writes a version and
+  `bump` only sizes the release (PATCH under `patch`, MICRO otherwise), and
+  `bump: never` is refused next to `changelog_fragments`, so drop it before
+  switching.
+- **CI results belong to one commit.** Checks and the READY note each name a
+  sha, so after any push, a merge of main included, land refuses until checks are
+  green (and, where a READY note is needed, `ready` has run) at the new head.
+  A `pull_request` CI run tests GitHub's merge commit rather than your branch:
+  your branch merged onto main as main was when the run started.
+- <a id="ci-carry-base-moved"></a>**A green run carries across a base move
+  when only the base moved (GST-3567).** When main has moved past your
+  branch's fork point, that merge commit's tree is not your head's tree. The
+  lane carry (`gstack-evidence record-ci`,
+  `gstack-ci-carry`, and pregate's own carry and `clear --run`) still counts
+  the green run for your head when the merge commit's parents are a commit on
+  main and then your pushed head, and your pull request's own added and
+  removed lines in that merge are byte-identical to your head's, at the same
+  places (the zero-context patch-id and hunk positions `lib/own-lines.ts`
+  `ownLinesSame` compares for a base-only merge of a reviewed head). Main may
+  have changed other files, or other parts of the files you changed, but no
+  line you changed and none next to one. The `CI_CARRY:` receipt
+  then adds `base_moved=<main commit>`. This is safe for two reasons. The run
+  tested exactly your pull request's changes, on a main newer than the one
+  your head forked from, so it tested no less than a run of your head's own
+  tree would have. And neither run tested the tree that lands: under
+  `merge: direct`, [`land --pin`](#land-direct) checks that tree itself with
+  `land.merged_ci` (CI on the pin merged onto the tip) and
+  `land.merged_checks`, and its verification never takes this rule
+  (`lib/land-merged-ci.ts` calls `verifyRun` without it). A repo whose `land`
+  is `null` lands a stale base unchecked (`STALE_BASE: warn`) either way.
+  The run still doesn't carry when main also changed a line your pull request
+  changes or one next to it, when the merge is of a commit other than your pushed head, or when
+  the run isn't green. A `CARRY_DIAGNOSIS:` line says which, and `tree_mismatch`
+  keeps its fix: dispatch the workflow on the branch
+  (`gh workflow run <workflow> --ref <branch>`), which tests your head's own
+  tree, or, when it can't be dispatched, merge main and push.
+- <a id="ci-carry-rerun"></a>**A carried run that passed only after a re-run is marked, not refused.**
+  When only a run's failed jobs were re-run, its `tree.json` may list
+  `rerun_files` (the files whose newest result came from a re-run attempt) and
+  `attempts` (for example `[1, 2]`). The carry still accepts the run, but the
+  `CI_CARRY:` line, the `SHIP_RECEIPT:` line's `ci_carried=` field, and the
+  receipt line `ready` and `land` print all add `rerun=<files> attempts=<list>`,
+  so a pass on a re-run reads as flaky, never as a clean first-attempt pass. A
+  `tree.json` without `rerun_files`, or with an empty list, prints exactly as
+  before. A `rerun_files` that is not a list of paths, or `attempts` that is not
+  a list of attempt numbers, refuses that run
+  ([`CI_CARRY_RERUN_MALFORMED`](../crew/docs/troubleshooting.md#ci-carry-rerun-malformed)).
+
+<a id="land-direct-contract"></a>
+#### Every check land makes
+
+Under `"merge": "direct"` in the base policy, the Captain merges one READY PR
+at a time with `gstack-ship-queue land --pr <n> --pin <sha>`, where `<sha>`
+is the head the READY names. There's no train and no stamp commit. GitHub's
+required checks plus `--match-head-commit` stay the gate. When the pin
+doesn't hold the tip of `origin/main`, those checks never ran on the tree that
+would land, so land tests that tree itself with the base policy's
+`land.merged_checks` (below). Versions aren't set per PR: a PR carries only its
+`changelog.d` fragment, VERSION stays where it is, and the
+[release PR](#release-stamp) stamps the version and folds the fragments. Land
+refuses, and merges nothing, unless all of these hold (a `release/<version>`
+head is checked by the release rules below instead of the READY and
+release-file rows):
+
+| Check | Refusal |
+|---|---|
+| the base policy sets `merge: direct` | `QUEUE_NOT_READY` |
+| the PR is open, on the base, from this repository | `QUEUE_NOT_READY`, `QUEUE_TRAIN_UNTRUSTED` |
+| the PR head is the pin | [`QUEUE_LAND_PIN_MOVED`](../crew/docs/troubleshooting.md#queue-land-pin-moved) |
+| no serious finding, hold or rejected approval is open, and a change that can't be undone got its second look ([the land check](#land-check)) | `QUEUE_NOT_READY` |
+| with `full_e2e: true`, a READY note from `ready` exists at the pin | `QUEUE_NOT_READY` |
+| no freeze is active (with `--repair`: one is, and its repair slot is free or already this pin; a backstop freeze left from before `release_gate` only warns; see [direct freeze](#direct-freeze)) and no land lock is held | [`QUEUE_TRAIN_FROZEN`](../crew/docs/troubleshooting.md#queue-train-frozen), `QUEUE_NOT_READY`, `QUEUE_LAND_LOCKED` |
+| VERSION, the `package.json` version, the CHANGELOG and `.gstack/version-path` are unchanged since the merge base (a repository with neither `VERSION` nor `.gstack/version-path` at both refs has no version file to stamp) | [`QUEUE_LAND_STAMPED`](../crew/docs/troubleshooting.md#queue-land-stamped) |
+| every check at the pin is green with none pending, and each `changelog_fragments.required_checks` entry passed there | [`QUEUE_LAND_CHECKS`](../crew/docs/troubleshooting.md#queue-land-checks) |
+| GitHub reports the PR `MERGEABLE` and `CLEAN` | [`QUEUE_LAND_NOT_CLEAN`](../crew/docs/troubleshooting.md#queue-land-not-clean) |
+| land takes the land lock (`land-pin:<pin>` journal, phase `merging`) and re-fetches `origin/main`; it takes over a lock an earlier `land --pin` run of the same PR left, and another lander's lock whose land exited or expired ([the land lock can't go stale](#land-lock)); `--break-lock` breaks a stale lock of unknown state under the usual rules, never a running land's | `QUEUE_LAND_LOCKED`, `QUEUE_NOT_READY` |
+| when the base moved past the pin's merge base and the base policy lists `land.merged_checks`: `--allow-repo-commands` was passed, the pin merges onto the tip without a conflict, and every command passes on that merged tree | [`REPO_COMMANDS_NOT_ALLOWED`](../crew/docs/troubleshooting.md#repo-commands-not-allowed), [`QUEUE_LAND_NOT_CLEAN`](../crew/docs/troubleshooting.md#queue-land-not-clean), [`QUEUE_LAND_MERGED_CHECKS`](../crew/docs/troubleshooting.md#queue-land-merged-checks) |
+| when the base moved past the pin's merge base and the base policy sets `land.merged_ci`: the workflow's run on the merged commit is green, and `lib/run-evidence.ts` accepts it under the named run profile with the merged tree as its tested tree | [`QUEUE_LAND_MERGED_CHECKS`](../crew/docs/troubleshooting.md#queue-land-merged-checks) (a red run), `QUEUE_NOT_READY` |
+
+Release outputs (the agents digest) are checked by the Version Gate, which must
+be green at the pin: it accepts an output only when it equals what the release
+tool generates at the merge base's VERSION. A green PR merged onto newer
+commits can still break main (#3886 pushed a skill file past its size cap
+that way). So when the base moved, land builds the pin merged onto the tip of
+`origin/main` in a fresh clone outside the checkout, with its own `.git` and a
+copy of the checkout's `node_modules`, runs each `land.merged_checks` command there in order, and prints
+`MERGED_CHECKS: pass tree=<tree> base=<tip> pin=<pin> checks: …`. The
+commands are repo commands: the merged tree's `package.json` decides what
+`bun run` does, so the PR controls them. Land runs them only with
+`--allow-repo-commands`, with `PATH` and the locale as the whole environment
+and a throwaway `HOME`, so no token reaches them through the environment,
+runs git around them with hooks and fsmonitor off, and kills a command's whole
+process group with SIGKILL when it ends or times out. A scrubbed environment
+alone doesn't stop a check reading land's own through `/proc/$PPID/environ`
+or a `/proc` scan (GST-1421), so on Linux land makes itself non-dumpable before
+the first check, which closes its `/proc` environment, memory and ptrace to
+processes of the same user. The `git` and `gh` processes land starts
+afterward still carry its environment, so land also becomes the subreaper of
+everything the checks start and kills whatever a check leaves running, even a
+process that left its group with `setsid` or a double fork. When land can't
+set either, the checks don't run. macOS has no `/proc`, but `ps -E` still shows
+land's starting environment to a same-user process. A check that moves HEAD
+off the merged commit fails. Land re-reads the base policy after the locked
+fetch, so a `land.merged_checks` that main gained meanwhile applies. When the
+merged tree's lockfile or `package.json` dependencies differ from the
+checkout's, the copied `node_modules` can't vouch for it: land refuses with
+`QUEUE_NOT_READY` before any check runs, and the lane merges main and re-ships.
+What a check writes in the clone (its `.git`, hooks, config or `node_modules`)
+stays there, and land deletes the clone afterward. A check still runs as
+land's user, so it can write outside the clone by absolute path, to files
+land's later git and gh calls read with land's full environment. So before the
+checks land pins the absolute paths of `git` and `gh` (`lib/tool-path.ts`) and puts
+their directories first on its own `PATH`, so a `git` a check drops earlier on
+`PATH` never runs, and it records the config and hooks of the checkout's git
+directories, the `commondir` and `gitdir` files and the checkout's `.git` that say
+where git finds them, every config file git loads in the checkout (includes
+and the global file among them, plus the global and XDG files when absent),
+gh's `config.yml` and `hosts.yml`, the pinned `git` and `gh` files, and every hop of
+a symlink among them. When a check changed or added any of them, land
+restores nothing: it refuses with `QUEUE_LAND_MERGED_CHECKS` naming each path,
+makes no further git or gh call and leaves the land lock held. Inspect each
+named path and restore it from a trusted copy (delete a hook the checks
+added), then release the lock without running the checks with
+`gstack-ship-queue land --pr <n> --pin <sha>` (no `--allow-repo-commands`: it
+refuses with `REPO_COMMANDS_NOT_ALLOWED` and releases the lock). Land's own git
+calls in the clone run with the checks' environment, and no git call
+`gstack-ship-queue land` makes runs a hook or fsmonitor. That includes the managed
+pre-push guard: land pushes only the lock and notes it writes and, under
+`land.merged_ci`, the merged commit of commits that were already pushed, and a
+hook run after the checks is the opening this closes. It doesn't otherwise
+sandbox the filesystem: a command can still write the checkout's other files
+and read anything the user can (other processes' environments, credential
+files), so pass the flag only for a base policy and PRs you trust to
+run. A list such
+as typecheck plus the size ratchets takes about two minutes, against a main
+merge and a CI round per PR. gstack's own policy runs
+typecheck, the generated-docs freshness check, and the size and budget guards
+plus the core files of `test:quick` through the strict free runner on
+`test/land-merged-checks.txt`. Raw `bun test` exits 0 when a test calls
+`process.exit(0)` or a listed file is missing; the runner fails both. It
+doesn't run `test:quick` itself, because its browser tests find no Chromium
+under the throwaway `HOME`. Without the key, land prints
+`STALE_BASE: warn … no land.merged_checks configured` and merges the stale
+base untested, as it did before the key.
+
+When the base policy sets `land.merged_ci` (`{ workflow, profile }`), land then runs CI
+on the same merged tree: it pushes the merged commit to the scratch branch
+`gstack-land/<n>`, dispatches the workflow there, waits up to 45 minutes, and
+prints `MERGED_CI: pass <workflow> run <url> on the merged tree <tree> (profile
+<profile>)` only when `lib/run-evidence.ts` accepts the run under that run profile
+of the base's `.gstack/pregate.json`, with the run's head commit as its head and the
+merged tree as its tested tree. A red run refuses with
+`QUEUE_LAND_MERGED_CHECKS`; a run that can't be pushed, dispatched, finished in
+time or proved refuses with `QUEUE_NOT_READY`; the branch is deleted either way.
+
+Every land builds a new merged commit, so before it dispatches, land looks for a
+run an earlier land already started on the same tree: a `workflow_dispatch` run
+of the workflow on `gstack-land/<n>` (GitHub keeps the run and its branch name
+after the branch is deleted) or at this merged commit, whose head commit has the
+merged tree. It matches on the tree, never the commit. The newest such run that
+wasn't cancelled decides: a finished green run lands with no new dispatch (the
+`MERGED_CI` line adds `run by an earlier land at <commit>, not dispatched
+again`), a run still queued or running is waited on for up to 45 minutes, and a
+red one refuses with `QUEUE_LAND_MERGED_CHECKS`. Only a finished green run that
+no longer proves the tree (its artifact expired, or it is past the profile's
+`max_age_hours`) is passed over for a fresh dispatch. So when GitHub's runner
+queue is slower than 45 minutes, the timeout's `QUEUE_NOT_READY` names the run,
+and rerunning the same `land` while main hasn't moved waits on that run, or lands
+at once when it has already passed, instead of joining the queue again. For a
+flaky red run, rerun the run once (`gh run rerun <id>`) and then land, which
+waits on its new attempt; rerunning land alone finds the same red run.
+The run is on CI runners, so it needs no `--allow-repo-commands`, and
+`--dry-run` dispatches nothing. gstack's own policy dispatches `free-tests.yml`
+under `ci-reuse/free-tests`, so the whole free suite has run on a stale-base tree
+before it lands (about 5 minutes); its `merged_checks` still run first and fail
+fast. A rerun after the merge checks the landed tree with `merged_checks` only,
+and main's own push run tests it in CI. When main didn't move again before
+the merge, the landed tree is the one this run tested, so main's push run of
+`free-tests.yml` reuses it instead of running the suite a second time
+([pregate.md](pregate.md#ci-reuse)).
+
+Then land runs `gh pr merge
+--squash --match-head-commit <pin>` (`--merge` under `history: merge-only`),
+reads the merge commit, and checks that its tree is the pin merged onto the
+merge commit's parent. The land lock keeps other gstack landers off main
+from the re-fetch to the merge, but a merge outside gstack can still land in
+between. When that parent is neither the base land checked nor
+one the pin contains, main moved between the check and the merge: land runs
+`land.merged_checks` again on the landed tree, and reports
+[`QUEUE_LAND_UNVERIFIED`](../crew/docs/troubleshooting.md#queue-land-unverified) when they
+fail or the key is absent. Last, it writes a `land` note on `refs/notes/gstack-trains`
+and releases the lock. Land refreshes the lock right before the merge and
+refuses if another lander broke it meanwhile. A rerun after GitHub merged goes
+straight to the tree check and releases a lock an earlier run of the same land
+left. It doesn't know which base the first run checked, so when GitHub merged
+onto a base the pin doesn't contain, it runs `land.merged_checks` on the landed
+tree (they need `--allow-repo-commands` there too), and without the key it
+prints a `STALE_BASE: warn` line and checks the tree only. `--dry-run` takes
+no lock, runs every other check, prints `DRY-RUN: land.merged_checks not run`
+in place of the merged checks, and merges nothing; on a PR that already
+merged it verifies nothing. Under `merge: direct`, `train build` refuses and
+names this command.
+
+<a id="land-lock"></a>
+#### The land lock can't go stale
+
+`land --pin` holds `refs/notes/gstack-land` only while it runs. When that run dies
+(its machine restarts, or the shell that started it is killed), nothing releases the
+lock, and every other land refuses with `QUEUE_LAND_LOCKED`. On 2026-11-22 that kept
+about 15 green gstack PRs waiting for hours behind #4670. So each lock a direct land
+writes records the process holding it (boot id, pid namespace, pid, process group,
+start time and a random mark) and an `expires_at` 90 minutes after its last phase,
+which is longer than any normal land (`land.merged_checks`, up to 45 minutes of
+`land.merged_ci`, then the merge). The run also keeps a mark file under
+`$GSTACK_STATE_ROOT/ship-queue/land-owners/` until it releases. The next land judges
+the lock before anything else:
+
+| The holder is | How land knows | What land does |
+|---|---|---|
+| running | a process in the holder's process group that started at or after it is alive on this machine (the holder, or a child it started, even one orphaned when the holder died; never the judging run itself, its ancestors or its siblings) | refuses, even with `--break-lock`, naming the process to stop if it is stuck |
+| gone | that group has no such process left, or a mark file written by this same machine (hostname and machine id) under an earlier boot id shows it wrote the lock before it last restarted | takes it over, no flag needed |
+| unknown, expired | it ran on another machine, or an older gstack wrote it without a process, and `expires_at` (or its last phase plus 90 minutes) has passed | takes it over, no flag needed |
+| unknown, not expired | as above, before the expiry | refuses with the expiry time and the fix: rerun after it, or pass `--break-lock` once you know that land stopped (the usual `--break-lock` rules apply) |
+| held on purpose | its mark file here records a hold: `land.merged_checks` were running when it stopped (they run in their own process group, so a check may still run and the git directory was never compared), or they changed the checkout's git directory | refuses on this machine even after the expiry, that PR's own rerun with `--allow-repo-commands` included; make sure nothing it started still runs and the git directory is intact, then release it with that PR's own `land --pr <n> --pin <sha>` without `--allow-repo-commands` (or `--break-lock` when no check changed the git directory) |
+
+Every takeover prints `LOCK_TAKEOVER: <lock> (holder, phase, since): <why>` and writes
+`took_over` (the PR, the holder, the lock commit it replaced, why and when) into the
+new lock, whose commit subject ends `(took over #<n>: <why>)`, so
+`git log refs/notes/gstack-land` is the takeover log. The takeover is written under an
+exact lease on the lock commit it judged: if another lander moved the lock meanwhile,
+the takeover fails instead of replacing the newer lock, and a land whose lock was taken
+over can no longer move or release it, because a retry adopts only a lock that carries
+its own mark (two machines can share a hostname and a pid). A hold lives in the
+holding machine's state root and names that machine, so another machine, whose
+checkout the checks never touched, still takes the lock over once it expires. A land
+that cannot write the hold before its checks start runs no check and merges nothing. Telling whether a holder
+runs needs Linux's `/proc`; elsewhere only the expiry applies. Locks from the
+stamp-at-merge `land` and from `train land` keep the rules in
+[the per-PR merge step](#gstack-ship-queue-land-the-per-pr-merge-step).
+
+<a id="revert-drill"></a>
+#### The revert drill: proof a repository can undo a bad land fast
+
+A low-risk PR may land on its own green head without being re-tested when main moves
+only in a repository that
+has shown it can undo a bad land quickly: if main goes red, its culprit is reverted
+within 30 minutes. The drill proves that once, with a clock:
+
+1. Open a harmless one-line docs PR (a sentence nothing depends on), /gstack-ship it, and land
+   it the normal way: `gstack-ship-queue land --pr <n> --pin <head>`.
+2. Make its revert on a fresh branch from main (`git revert --no-edit <merge sha>`),
+   open the PR, /gstack-ship it and run `gstack-ship-queue ready`. Start the clock there.
+3. Land the revert with `land --pin`, then wait for main's push checks at its merge
+   commit with `gstack-ship-queue verify --post-merge <merge sha>` until it prints
+   `POST_MERGE: green`. Stop the clock.
+4. Report both PRs, both merge commits, the start time, the green time and the minutes
+   between, and record the drill in the crew's notes. Under 30 minutes, low-risk PRs may land this way. Over 30 minutes, the repository keeps re-testing every land until
+   the slow step is fixed and a new drill passes.
+
+<a id="direct-freeze"></a>
+#### The freeze under `merge: direct`: `land --pin --repair`
+
+While main's policy keeps a `train` block, the main backstop gates every push
+to main, and a red gate writes a freeze record (`train backstop`) to
+`refs/notes/gstack-trains`. `land --pin` and `release-cut` refuse while it is
+active (`QUEUE_TRAIN_FROZEN`), and `train build --repair` is off with the
+trains. Once main's policy declares [`release_gate`](#release-gate) the
+backstop stands down and writes no freeze, so `land --pin` prints a
+`FREEZE: warn only:` line for a backstop freeze left from before and lands;
+a train's freeze still refuses. `release-cut` keeps refusing on that freeze
+until a green release gate sits on a commit that contains its main (under
+`changelog_fragments`, stamp and land a release PR first, then
+`gstack-release-gate run --ignore-cadence` runs one now). Otherwise the repair goes through land:
+
+1. `gstack-ship-queue land --pr <n> --pin <sha> --repair` admits exactly one PR.
+   It runs every check in the table above. Then, under the land lock and after
+   fetching the notes ref, it records `repair: { pr, head, train: null }` on the
+   freeze, prints `REPAIR: #<n>@<sha> admitted under the land lock`, and lands
+   the PR. The freeze stays active. Without an active freeze, `--repair`
+   refuses with `QUEUE_NOT_READY`; a land without `--repair` stays refused.
+   A train's freeze and a `release/<version>` head are refused with
+   `QUEUE_TRAIN_FROZEN`: only a backstop freeze takes a land repair, and a
+   release never repairs main.
+2. A second `--repair` at another pin is refused while the admitted repair
+   has merged on GitHub at its recorded pin (or GitHub can't say). One that
+   never merged there, such as a land refused after the record was written or
+   a PR merged by hand at another head, gives way to the next. A repair
+   train's slot (`train` set) is never taken.
+3. The backstop on the repair's main clears the freeze only on evidence: its
+   gate is green on a commit at or after the freeze's main (by ancestry) that
+   contains the merge the repair's `land` note names, and main is still that
+   commit. While a freeze is active, a green-train record never stands in for
+   the gate. It writes `cleared_at`
+   and `cleared_by: "repair #<n>; backstop <run> green on <sha>"` and prints
+   `BACKSTOP: freeze cleared (…)`. A green gate without that evidence prints
+   [`BACKSTOP: green, but the freeze stands: <why>`](../crew/docs/troubleshooting.md#backstop-freeze-stands).
+   No green gate, no clear.
+4. A red gate keeps the freeze and rewrites its reason with the new run
+   ([`BACKSTOP: red, and the queue is already frozen`](../crew/docs/troubleshooting.md#backstop-red-frozen)).
+   When that main contains the admitted repair's merge and the gate concluded
+   `failure`, the repair is spent: the slot is freed for the next `--repair`. A
+   gate that never judged it (no run, cancelled, past the deadline) keeps the
+   slot and says so in the reason. Main doesn't move while frozen, so both
+   lines name `gh run rerun <backstop run id>` to gate the same commit again
+   once the cause is fixed. Both steps rewrite the freeze by compare-and-swap
+   after the gate finishes: they start from origin's notes, push without
+   merging, and start over when the push is rejected. So a repair recorded
+   while a gate ran is never overwritten, and a freeze the notes fetch can't
+   read is never rewritten (`failed`).
+
+A tooling fix merged by hand while frozen (`gh pr merge --squash
+--match-head-commit`) clears nothing: its backstop, green or red, finds no
+admitted repair. Train freezes keep their own path: `train build --repair`,
+cleared by that train's verify.
+
+<a id="release-stamp"></a>
+### Versions at release: the release PR (`merge: direct`)
+
+Under `merge: direct`, VERSION, the `package.json` version, CHANGELOG.md, the
+release outputs and the `stamp_paths` constants move only in a release PR.
+Before each regular stable cut (Monday and Thursday), and in the same turn it
+lands a PR whose fragment carries `important:` ([the daily
+check](../crew/docs/release-cut.md#the-daily-check)), the Captain runs:
+
+```bash
+gstack-release-stamp open            # --dry-run prints the stamp and creates nothing
+```
+
+It stamps a fresh worktree of `origin/main` with `gstack-restamp --release`,
+commits the result on `release/<version>`, pushes that branch and opens its PR.
+On Capy (`GSTACK_CAPY=1`) it pushes the branch but leaves the PR to the host's
+PR tool, printing a `HOST_PUBLISH: pr-create` line instead
+([host publish](troubleshooting.md#host-publish)).
+The release stamp folds every fragment in `changelog.d/` under one new CHANGELOG
+heading and deletes the files. The new version is the base's plus the highest
+bump any fragment declares (the policy `bump` when none does). It reruns the
+release tool, and it moves a tentative `stamp_paths` mention (a `*_KEY_VERSION`
+a PR wrote ahead of its release) on lines added since the last version change.
+With no fragment on main it refuses with
+[`RELEASE_STAMP_EMPTY`](../crew/docs/troubleshooting.md#release-stamp-empty). The release
+PR's body lists one line per change, never a subsection heading.
+To correct a fragment already on main, land a small PR before the stamp that deletes it and adds the corrected text under a new file name (an edit in place is `CHANGELOG_FRAGMENT_INVALID`): `--release` refuses any head but a clean `origin/main`, so the release itself never carries the fix.
+
+When the release PR's checks are green, the Captain lands it like any other PR:
+`gstack-ship-queue land --pr <n> --pin <head>`. On a `release/<version>`
+branch, land needs no READY note. It asks [the land check](#land-check) and checks that the
+head is exactly the release stamp of its merge base, and that the merge base is
+still the tip of `origin/main` (open the release again if main moved, so no PR
+ships under a version its fragment missed): every fragment there folded and
+none added, the version equal to the base's plus their bump, every
+other change a stamp by the [tree receipt](#tree-receipt)'s rules, and a
+changed release output equal to what the release tool generates at the new
+version. A release may not delete a release output. Anything more is
+[`RELEASE_STAMP_INVALID`](../crew/docs/troubleshooting.md#release-stamp-invalid), and
+nothing merges. A rerun after GitHub merged the release fetches the pin first,
+then reads the pin's parent, the main commit it was stamped on, and checks that
+the release merged onto it; a parent it can't read is `QUEUE_NOT_READY`, never
+a pass. The Version Gate (`Check VERSION is not stale vs queue`)
+applies the same test, so a release head passes it while any other PR that
+changes VERSION still fails it. Once the release PR lands, the next stable cut
+tags `v<version>` ([releases.md](releases.md)).
+
+<a id="migrating-to-fragments"></a>
+### Migrating to fragments
+
+Before turning the key on, run `gstack-ship-queue land --census` (read-only).
+It prints one line per open PR, saying whether land would fold its fragments, re-head a legacy
+`[Unreleased]`, rewrite a tentative per-PR VERSION bump, resolve a
+release-field-only conflict, write an entry from the title, or refuse on a
+product conflict. Then set `changelog_fragments` and `min_gstack_version` in
+one policy PR; a claim-at-open repository switches `queue_mode` to
+`stamp-at-merge` in the same PR. Open PRs need no change: `land` handles each
+census case. Rollback is removing the key. With it off, `gstack-restamp`
+neither folds nor deletes fragment files, so first land every open PR that
+carries a fragment (`land --census` lists them) or move each fragment's text
+under `[Unreleased]` in its PR; otherwise that entry never reaches CHANGELOG.md.
+
+<a id="tree-receipt"></a>
+## The tree receipt
+
+```bash
+gstack-tree-receipt --from .gstack/tmp/gate-ahead.json --predecessor-pr 41 --bundle evidence-bundle.json
+gstack-tree-receipt --gated <sha> --current HEAD --json
+```
+
+Compares two **committed heads** (a working-tree fingerprint can name objects
+unreachable once the gate VM is gone) and prints the gated and current heads,
+both tree ids, the version pair, the predecessor the gate assumed, the diff
+limited to stamp files, one line per file with its rule and verdict, one line
+per gate, then two verdict lines:
+
+```
+TREE: same-modulo-stamps | changed (<residual paths>)
+gate-reuse: eligible (reusable: tests; rerun: digest) | not-eligible (<what changed>) — fix: <rerun command> (GATE_REUSE_NOT_ELIGIBLE)
+```
+
+Hunks are classified per file type: the version file (old → new only), the
+manifest (`version` key only), npm and bun lockfiles (root `version` keys
+only, where `gstack-version-bump` writes; a dependency entry is `changed`),
+the CHANGELOG (a heading move or re-heading, compared as an order-independent
+multiset of entries; under `changelog_fragments`, also exactly the deleted
+fragments folded under the new heading, and those deletions are stamps), `stamp_paths` and `release_outputs` (every
+removed/added pair must be an exact `(was X)` / `since: X` / `vX` rewrite (a quote around X in the first two forms included) with
+X the gated version, or a newer version of the repo's width that the
+stamp_paths stage moves (a tentative `*_KEY_VERSION` written as the next
+minor, #3512; a version older than the gated one, or of another width, is a
+hand edit), and the replacement the current one, so a dependency pin
+that happens to equal the old version is `changed`; `stamp_patterns`
+templates count as stamp forms too). A `release_outputs` file that is more than
+those rewrites (a release tool that renders content, GST-1176), or that the
+stamp adds, is a stamp, rule
+`release_tool`, when the policy's `release_tool`, rerun on the current head at
+its version, writes it byte for byte: the release PR's and the Version Gate's
+rule. The tool is repo code, so the receipt reruns it only with
+`--allow-repo-commands`, and `train build --allow-repo-commands` applies it to
+each stamped prefix; without the flag the file stays `changed`. The rerun is
+the Version Gate's: the stamped head (CHANGELOG folded, fragments deleted), a
+bare environment and a 120-second limit, so an output that depends on anything
+else fails closed as `changed`. `gstack-pregate clear --receipt
+--allow-repo-commands` applies the same rule to a remote gate receipt from a
+predecessor tree (GST-3067). With `stamp_files` set, a file outside it and
+outside `release_outputs` is `changed (stamp_files: not in the repo's
+stamp_files allowlist)` whatever its diff; a `release_outputs` path is judged
+by the release-output rule above. Any other byte is a change. A diff git cannot produce between the two
+heads fails closed with `EVIDENCE_IDENTITY_UNKNOWN` and git's reason; it never
+reads as no change.
+
+Equivalence is decided per gate. A lane in `stamp_sensitive_gates` always
+`rerun`s; a verified lane is `reusable` only when the tree is same-modulo-stamps
+and the execution identity in the bundle equals the current one: Bun and Node
+versions, OS and arch, every lockfile's identity (root version normalized
+away), the `.github/workflows` tree id, runtime pin files and
+`package.json#engines`, and the runner image when either side knows it. Without
+a bundle the identity is unknown and the receipt is `not-eligible`. When the
+recorded predecessor head is no longer the predecessor PR's head (checked
+through `--predecessor-ref` or `gh pr view --predecessor-pr`) the receipt
+prints `PREDECESSOR MOVED <old> -> <new> — fix: gstack-restamp --after <pr>
+again (RESTAMP_PREDECESSOR_MOVED)` and refuses `eligible`.
+<a id="plain-titles"></a>
+## Plain titles: `.gstack/plain-titles.json`
+
+People outside a project read its pull requests and commit log to decide
+whether it is worth using. So PR titles (and the squash commit titles they
+become), branch names, the opening of each PR body, changelog entries and commit
+subjects say in everyday words what changed for someone using the project, for
+example "Stop gstack from hitting GitHub's rate limit while it waits on PRs".
+
+**Front for humans, end for machines.** The rule applies to the readable front.
+A title may end with one group of references, such as `(GST-1713)`,
+`(GST-1808, GST-1809)` or `(#4122)`; that group is never checked. A branch
+may end with one tracker code (`capy/github-rate-limit-gst-1713`). A PR body
+shows at most three plain lines before its first collapsed section (what
+changed, why, and what the reader has to do), folds everything else, and keeps
+tracker codes, the ship record and other machine-read lines in the Agent notes
+section at the end, below the `<!-- gstack:agent-notes -->` marker. The checker
+skips that section. [writing-prs.md](writing-prs.md) has the whole shape, the
+default word list and the commit every merge makes.
+
+Wording is always a warning. It can be edited after the fact, so it never stops a
+post, a push, a check or a merge. What the checker names in the front:
+
+- a tracker code matching one of the policy's `codes` patterns;
+- a word or phrase from `terms` (whole words, any case; in branch names a
+  hyphen or underscore counts as a space);
+- in titles and commit subjects, a `word(scope):` prefix, since the scope is
+  usually an internal module name. A bare `fix:` or `docs:` is allowed, and so
+  is a leading version such as `v1.98.0.0 release`;
+- in the PR opening, a first block that is a heading, code block, list, table,
+  HTML or image;
+- in the PR body once folded (`PLAIN_BODY_REFUSED`), more than three lines or 600
+  characters before the first fold, text outside a fold below it, a listed word
+  above the Agent notes section, or a /gstack-ship record outside that section;
+- in a changelog entry, a tracker code anywhere, and a listed word in the bold
+  lead. Code spans, code blocks, links and quoted words are skipped.
+
+### The policy file
+
+Each repository opts in by committing `.gstack/plain-titles.json`
+(`gstack-plain-title init` writes an example; `gstack-plain-title validate`
+checks it). Without the file every check passes with
+`PLAIN_TITLE: none (no policy)`, so gstack's own word list never warns in
+another project. The keys:
+
+| Key | Meaning |
+|-----|---------|
+| `codes` | Regex patterns for tracker codes, matched in any case. Keep them narrow: `\\b(?:GST\|GSTA)-\\d+\\b`, not every `ABC-123`, so `UTF-8` stays readable. |
+| `terms` | The project's own words that mean nothing to an outside reader. |
+| `allow` | `{ "text", "reason" }` entries. A refused match inside an allowed phrase passes. Every entry says why. |
+| `since` | A date (`YYYY-MM-DD`, midnight UTC). PRs created before it are not checked. |
+| `exempt_branch_prefixes` | Branch prefixes that gstack's own tools generate; those branches are not checked, and their bodies only warn. |
+| `replace_default_terms` | `true` uses `terms` alone; by default gstack's own list (outside voice, pregate, receipt, ledger, fix-check, carry, stamp, restamp, train, lane, soak and their plurals) is added to it. |
+| `body_since` | A date: under `--mode refuse`, the body shape refuses only for PRs created on or after it (default: `since`). |
+| `unfolded_headings` | Heading texts, without the `## ` and in any case, of PR body sections that another check in the repository reads, such as `Wall of shame review report`. gstack-post leaves those sections open where they are, and the body shape check does not count them against the three-line limit or as text outside a fold. Listed words and receipt placement are still checked there ([writing-prs.md](writing-prs.md#sections-kept-open)). |
+
+The smallest valid file is
+`{"codes": [], "terms": [], "replace_default_terms": true, "since": "YYYY-MM-DD"}`,
+plus `unfolded_headings` if you need it. Any file turns on the warnings: a
+`word(scope):` title prefix and a body that breaks the shape are named for PRs
+opened on or after `since`. A repository that only needs one section kept
+open, and wants no other checks, can skip the file and use the
+`<!-- gstack-post: keep-unfolded -->` line under that heading instead.
+
+gstack's own file lists its tracker prefixes (GST, GSTA, GBRA, GEVA, FOUN, HARN,
+ALPH) and R-numbers (`R76`), the crew and Captain names, and the words last
+week's titles used most: voices, outside voice, pregate, fix-check, ledger,
+receipt, train, wave, lane, restamp and no-stop, with their plurals where
+they were used. It exempts `release/` (the release PR), `wave/` (wave PRs) and
+`gstack-land-repair/` (land's repair PR). The allow list is one entry, kept short
+on purpose:
+
+| Allowed | Why |
+|---------|-----|
+| `R2` | Cloudflare R2, the storage service, not a rules number. |
+
+"merge train" is not allowed: to a reader outside the crew it still names
+gstack's own merge process, so titles say "merge several PRs together" instead.
+
+### Where it runs
+
+1. **/gstack-ship, before posting.** /gstack-ship writes a plain title and runs
+   `gstack-plain-title check` on the title, the branch (before its first
+   push), the PR opening and the changelog fragment, rewrites what it names
+   once, and carries on.
+2. **gstack-post, before posting.** `gstack-post pr-title` and `pr-create`
+   run the title check first, print what it finds and still post. The credential
+   and private-data scan of the same bytes is separate and still refuses.
+3. **The "Plain title" CI check** (`.github/workflows/plain-title.yml`). It
+   runs on every new PR, on each push, and on every edit, one that changes only
+   the description included: if the newest run skips, GitHub stops counting the
+   earlier result and blocks the merge.
+   Every finding is a warning on the run, and the check passes. It fails only
+   when the PR cannot be read, the policy is invalid or the checker crashes.
+   It runs on `pull_request_target` with a read-only token and the base
+   repository's checkout, so a PR is checked against the policy and checker
+   already on main and cannot change either; the PR text reaches the checker
+   only as files. The PR that first adds the workflow does not run it for the
+   same reason.
+
+`gstack-plain-title check` exits 0 when everything passes, the policy is
+missing, the PR is exempt or there are only warnings, which is every finding
+unless `--mode refuse` is passed; 1 when something is refused under that flag;
+2 on a usage error; 3 when the policy is invalid. Each finding is
+one `PLAIN_TITLE:` line naming only the matched words, and the last line is
+`PLAIN_TITLE: ok | refused=<n> | warned=<n> | exempt (created before <since>) | none (no policy)`.
+Codes and fixes: [troubleshooting.md](troubleshooting.md#plain-title-refused).
+
+### Making it a required check
+
+The rollout took two merges. The first shipped the checker, the writers and the
+workflow. The second added `"Plain title"` to gstack's
+`changelog_fragments.required_checks`, so `gstack-ship-queue land` refuses a
+PR whose check is red (the checker did not run) or missing. A PR opened before the workflow existed has no
+run until its title or body is edited or a commit is pushed; do one of those
+before landing it. The workflow reads the PR body from the event file, not an
+environment variable, so a very long body still reaches the checker.
+
+## Approval classes
+
+`.gstack/approval-classes.json` lists change classes that need the owner's
+explicit approval before they land. The [land check](#land-check) asks for it.
+`gstack-approval-classes` reads the file only from `origin/<base>`, so a branch cannot
+weaken or drop its own classes.
+
+### Configuration
+
+Each entry in `classes` has a `name` (`^[a-z][a-z0-9-]{0,39}$`) and one or more
+matchers:
+
+| Key | Meaning |
+|-----|---------|
+| `name` | Short kebab-case identifier printed as `<class>@<digest12>` in scopes. |
+| `description` | Optional summary of why the class requires owner approval. |
+| `paths` | Glob patterns matched against changed file paths. |
+| `patterns` | Literal substrings matched against added lines in the diff. |
+| `allowed_paths` | Glob patterns excluded from this class's matches. |
+| `migrations` | When `true`, matches the ship policy's `migrations` files. |
+
+### Commands
+
+```bash
+gstack-approval-classes init [--force]
+gstack-approval-classes validate
+gstack-approval-classes check [--base <ref>] [--head <ref>] [--diff-base <sha>] [--json]
+```
+
+- `init` writes an example `.gstack/approval-classes.json` with `$schema` set
+  to `https://github.com/garrytan/gstack/docs/ship-policy.md#approval-classes`.
+- `validate` checks `.gstack/approval-classes.json` syntax and limits, exiting
+  `3` (`APPROVAL_CLASSES_INVALID`) on invalid fields.
+- `check` scans the diff and prints `APPROVAL_CLASS: <class> <file>:<line>` and
+  `APPROVAL_SCOPE: <class>@<digest12>` for each matched class, ending with
+  `APPROVAL_CLASSES: ok | found=<n> | none`. It exits `0` when no classes match
+  (or no config exists on base), `1` when classes match (`APPROVAL_CLASS_FOUND`),
+  and `3` when the base config is invalid or unavailable.
+
+### Citations
+
+When a change matches a class, the land check says no until the pull request's description
+cites the owner's approval for every matched scope:
+
+```text
+Approved by <owner> <YYYY-MM-DD> via <plan sha|comment or review URL|ref> [for <class>@<digest12>]
+```
+
+The citation must be authored by a ship-policy maintainer and bound to the
+current `<class>@<digest12>` token (or the class name plus every affected path),
+so approvals for earlier revisions or unrelated work do not carry over.
+See [troubleshooting.md](../crew/docs/troubleshooting.md#approval-classes-invalid) for
+error codes and remediation.
